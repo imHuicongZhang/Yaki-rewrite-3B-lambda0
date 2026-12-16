@@ -1,0 +1,163 @@
+{
+ "note": "Files copied verbatim with `git archive` from the named commits; nothing edited. Each entry: sha256 of the vendored bytes and the git blob id, checked equal to `git rev-parse <commit>:<path_prefix><file>` at preparation time.",
+ "sources": {
+  "kys3b_c593e44": {
+   "source": "github.com/imHuicongZhang/rewrite-3B, branch exp-600m-assembly (not on the remote); generation code identical to e7c6f27, which produced the 600M outputs",
+   "commit": "c593e44d25bb15a54399c4a20f2bf1cddcc4f03c",
+   "path_prefix": "01_data/",
+   "files": {
+    "configs/budgets.yaml": {
+     "sha256": "5182637852ad98df01fdb8d7e027a3a7d27f7b665f8183e7725afe0af931649e",
+     "git_blob": "b5eeadf896078fcf04aa5d7ef7d1959f0a28b5a6"
+    },
+    "configs/production.yaml": {
+     "sha256": "a725aa6dd356df7fee70b86be04b93b6044c436e52c48d7ab69cc0ca6acef239",
+     "git_blob": "099cf1da57c3e65d977162b1737cc463e31da441"
+    },
+    "configs/vllm.yaml": {
+     "sha256": "79beaa00c7f538fa0dd5bd989175fb659d7952e248a384dd69fa8eb7c28878ff",
+     "git_blob": "2bac7467a050c4121052ae1ca0f2f116ab20430d"
+    },
+    "prompts/PROVENANCE.md": {
+     "sha256": "8c414fb686dd88039bd32ada7cdc197f4ad188f5e55a8cadfe433ac3d872e10c",
+     "git_blob": "96293e93b86954772f375e034bdf0897d990dee2"
+    },
+    "prompts/distill/distill_prompt.txt": {
+     "sha256": "b2e5ed20f5a6f0f9fda38d27abfbb32dd296abe7e161d711a41a434a7b325e41",
+     "git_blob": "200cd2c3f6782d9fcfada993054fbdf1a4091a57"
+    },
+    "prompts/wikipedia_style_rephrasing_grounded.md": {
+     "sha256": "b83360f326a0f41834b48d2248344be29aaf4c3fa051dea3e81b539a8201d179",
+     "git_blob": "802aff3de60c17d2fd46840d5f89b924abb2601c"
+    },
+    "prompts/wrap/easy.txt": {
+     "sha256": "53a1065e5083f8d7ad48356ca9c2c2db990fd28fd97cbd74e05f8ed1d9687a36",
+     "git_blob": "a59c905002372bef0f74620d63e113c2c4009992"
+    },
+    "prompts/wrap/hard.txt": {
+     "sha256": "be88adedb86975098067fd0c5c49b0e1f9ca5fcd47b4d6ff1fd6afc88f05de56",
+     "git_blob": "f7c51e9fe090ffb0e11e7172ec8332aa32c153e9"
+    },
+    "prompts/wrap/qa.txt": {
+     "sha256": "8f8aeed2a9e351f66678d9042a9119de537afa19329e49da470c186c3be27692",
+     "git_blob": "04b1e23dfa83814fc2d6984dcfeecf62fcd1e998"
+    },
+    "prompts/wrap/wiki.txt": {
+     "sha256": "f846680db6cee21a6e8959963990a7726835a151bdff40e9926a8d853d2c20ed",
+     "git_blob": "41dfd8d26575f6e9c7c56e36b9c47916e6de93fa"
+    },
+    "prompts/wrap_prompts.json": {
+     "sha256": "b650a0cb689c2e668788bdcd28d54ad8d229c1cbcb28c3155b64bc2b9c25ba61",
+     "git_blob": "a9242e71434f78e1c7cd358970cbe1fe696c1db5"
+    },
+    "src/kys3b/__init__.py": {
+     "sha256": "90d79d728a9713da9b4764172220d465ff1f5da3697576f76e4f4bf928d5ee64",
+     "git_blob": "d73c99279041e376e75959729dda7c2022bbca6a"
+    },
+    "src/kys3b/calibration.py": {
+     "sha256": "3d38903c70b8a675a508e5b611a9475901cd8d4fa007e48dcc31beef7ad4ed56",
+     "git_blob": "deb06258eb2612b783424b36731e5cd041e2edf9"
+    },
+    "src/kys3b/claims.py": {
+     "sha256": "e0ae3d25546f63135db36473dc35819add9a8909774af30fc931d7de2a66b12b",
+     "git_blob": "c184b05fb8ff904621f77ae57e951026dd325f94"
+    },
+    "src/kys3b/config.py": {
+     "sha256": "0ff13ea11d11f498ace44fbeb9ec29d0afd3ab2aee34a443b16358c34300c296",
+     "git_blob": "59f19471fa99790b4a83ea9859eb2097a4d9f8ba"
+    },
+    "src/kys3b/disagreement.py": {
+     "sha256": "f650c9af296114959c70b7069f5992d2fb8f5542ae4e6d47d7c9d543e7af524a",
+     "git_blob": "6bce71916a1432cd0332c079b2a36475603134bf"
+    },
+    "src/kys3b/fasttext_score.py": {
+     "sha256": "955db70766780848a5f16ed084b684a2b0f871d0fa1654656020089e6137956a",
+     "git_blob": "c57c9f1f5d8395041359302827c1469053a5b48b"
+    },
+    "src/kys3b/io.py": {
+     "sha256": "0dc34fa3ea15731ab8ebe05984791ec1fb64b020eeb0757320eae8cab41314a8",
+     "git_blob": "69ed748f4b05bc808a8fc9a8ba237f937830354d"
+    },
+    "src/kys3b/manifest.py": {
+     "sha256": "11c811a56311a087d765d69ad36dbab566b7d542f6b5e641a1057a4681f9c8ed",
+     "git_blob": "5ac54fe32386b10255fe54319a3039b41334ba7d"
+    },
+    "src/kys3b/pool.py": {
+     "sha256": "1082014a2b3b41505da929609fc61a7d2e23c2cc836038282a9e584e136d09b6",
+     "git_blob": "c37d3335d62e8fd1729e4c66942cd0cdfca6acc2"
+    },
+    "src/kys3b/pool600.py": {
+     "sha256": "6fe51485eab75dd1b4467f05ab6e0ee690cb093fa7a51248fb67072f1b93bcda",
+     "git_blob": "3154906a82281b78be1aa9ef41465cb34ffc56ac"
+    },
+    "src/kys3b/post/__init__.py": {
+     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "git_blob": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    "src/kys3b/post/assemble.py": {
+     "sha256": "a6b990080be3deac7456d8de505f5680452de25d2254c163ab62026344c5d5c6",
+     "git_blob": "ffd1e0867ba48c5b927d2945f7118686da08fcb2"
+    },
+    "src/kys3b/post/collect.py": {
+     "sha256": "bb44c146d9d4143f25c663c8c204ec6de5dcb8b8cae7988dfcc89373fbe4d3c7",
+     "git_blob": "3c4f744f452b911926064b1297a80d29e3f43eb8"
+    },
+    "src/kys3b/post/mix.py": {
+     "sha256": "9c0859fff02ab34bbb7c35f8b85e2a3ebf66232a85f8b4f898ffc702596a3f63",
+     "git_blob": "e2ccea287eb49cab9ac003ca4e31160e6054aa26"
+    },
+    "src/kys3b/post/rewire.py": {
+     "sha256": "20e6c9e10404b170ce102487b7100870f7bff236401ea10fb980341d97b078bc",
+     "git_blob": "1af5ad7df71c7fa283663c19811159120ae93009"
+    },
+    "src/kys3b/post/strip.py": {
+     "sha256": "4533ca2958c5f25bd855acbe3181baf9a9dcbdddac0a6e5dcd17f0ed9985a605",
+     "git_blob": "05f44669d375fe7c7febcb5e16f4efde807144d6"
+    },
+    "src/kys3b/prompts.py": {
+     "sha256": "d9ae582e6ff5b9232c27ed33452257bbb1bb133bc25ce54eb28680b4fb1f114f",
+     "git_blob": "6414cc95e249f45b3f185d9a8c546680708d70f2"
+    },
+    "src/kys3b/rewrite/__init__.py": {
+     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "git_blob": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    "src/kys3b/rewrite/worker.py": {
+     "sha256": "ae0820f90dda44973e06763687d46b55a240c84fe14fefdb132dba0893c606df",
+     "git_blob": "ed8b524bd359023ef456ef3922412821b677c06f"
+    },
+    "src/kys3b/select.py": {
+     "sha256": "60fcf21bcdeeee8330cf83c0aecf91cbcf9152ea65494bc173cb915378f2287d",
+     "git_blob": "696b954e7d2e413feba297c2bcfc8cb50be8cda3"
+    },
+    "src/kys3b/shards.py": {
+     "sha256": "c0dbe77858fea008ee3efa67444cf81d7769df59454ffdfd6b452708f4fd06f9",
+     "git_blob": "91094e83696d6ec2a7e010b9fe0ebec620b4f735"
+    },
+    "src/kys3b/tokens.py": {
+     "sha256": "1f0e52a8a97ce723d64be00c3b78274556eb247870cbd387d9ba99adcf9eb516",
+     "git_blob": "f158d6faccc066ce8fa6d760e128075ae52bd02f"
+    }
+   }
+  },
+  "nanotron_f9dee35d": {
+   "source": "nanotron-kys-3b600m, the 3B training repository (tokenization tools only); Apache-2.0",
+   "commit": "f9dee35dc6d33b6361f67a91492d71638623c5ca",
+   "path_prefix": "",
+   "files": {
+    "LICENSE": {
+     "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+     "git_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64"
+    },
+    "tools/fix_ds_metadata.py": {
+     "sha256": "44c59847093907a4d07bcda6fa6f6706ac7050757d99c8843ada2638a357979b",
+     "git_blob": "7c903b392807a903244b7070b79d841a593dc260"
+    },
+    "tools/preprocess_data_parquet.py": {
+     "sha256": "84c6f64275482b03920dc1d8763622439ea1299d9f8b566ecdb56fbe07db4065",
+     "git_blob": "5abd53a424c8830da80c0de24f961c44c26da85b"
+    }
+   }
+  }
+ }
+}

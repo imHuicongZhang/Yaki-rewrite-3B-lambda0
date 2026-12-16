@@ -1,0 +1,4 @@
+configs/operator.yaml
+__pycache__/
+*.pyc
+.pytest_cache/

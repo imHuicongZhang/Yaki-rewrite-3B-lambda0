@@ -1,0 +1,48 @@
+# configs/operator.template.yaml -- THE ONLY FILE THE OPERATOR EDITS.
+#
+#   cp configs/operator.template.yaml configs/operator.yaml   # then replace every <...> value
+#
+# Every value written as <SOMETHING> is an unresolved placeholder.  `./setup.sh` and `./run.sh`
+# refuse to do any expensive work while a placeholder remains.  Everything else (model, prompts,
+# lambda, budgets, input revision, environment pins) is fixed in configs/release.yaml.
+#
+# Credentials are NEVER written here.  Log in with `hf auth login` (or export HF_TOKEN) before
+# running; the token is read from the standard Hugging Face location / environment only.
+
+# Absolute path on fast shared storage with >= 400 GB free.  Everything is derived from it:
+#   <WORK_ROOT>/envs/rewrite   the isolated Python environment (named `rewrite`)
+#   <WORK_ROOT>/inputs         pinned download of the input dataset (read-only after verify)
+#   <WORK_ROOT>/models         pinned Qwen2.5-7B-Instruct
+#   <WORK_ROOT>/cache          HF / pip / vLLM / torch-inductor / FlashInfer caches, TMPDIR
+#   <WORK_ROOT>/run            generation, post-processing, final corpus, reports
+#   <WORK_ROOT>/logs, STATUS.md, state.json, HANDOFF.md, RUNBOOK.md
+work_root: <WORK_ROOT>
+
+# GPUs this run may use, as CUDA device indices visible to the launching shell,
+# e.g. "0,1,2,3".  One independent single-GPU vLLM worker per listed device
+# (tensor_parallel_size stays 1).  Changing it between restarts is safe: work is claimed per shard.
+gpus: "<GPU_IDS>"
+
+# Hugging Face dataset repository that receives the FINAL λ=0 corpus and its audit manifests.
+# Must be YOUR namespace.  The input repo (wytro/3B-rewrite) is read-only and is refused here.
+output_repo: <YAKI_HF_NAMESPACE>/<OUTPUT_DATASET_NAME>
+output_private: <true_or_false>
+
+# How workers are started.  `local` (default) starts one background process per GPU on this
+# machine.  Use `slurm` only if your GPUs must be requested through Slurm; then fill the block.
+launcher: local
+slurm:                       # used only when launcher: slurm
+  partition: null
+  account: null
+  qos: null
+  time: "48:00:00"
+  extra_sbatch_args: []      # e.g. ["--constraint=gb200"]
+
+# CPU processes for post-processing / tokenization.  "auto" = min(32, usable CPUs - 2).
+cpu_workers: auto
+
+# Optional external logging.  Leave disabled unless you want it; no account is assumed.
+wandb:
+  enabled: false
+  project: null
+  entity: null

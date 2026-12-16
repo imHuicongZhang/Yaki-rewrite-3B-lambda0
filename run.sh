@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# ONE resumable run command:
+#   ./run.sh            production pipeline (requires a passed smoke test); safe to re-run after any interruption
+#   ./run.sh smoke      on-device smoke test of both prompts (namespace smoke/, never merged)
+#   ./run.sh status     STATUS.md: stages, generation units, live workers, claims, last error
+#   ./run.sh stop       stop this host's workers
+#   ./run.sh check      diagnostics + placeholder validation
+set -euo pipefail
+REPO="$(cd "$(dirname "$0")" && pwd)"
+cd "$REPO"
+CMD="${1:-run}"; shift || true
+python3 - <<'PY' || exit 2
+import sys; sys.path.insert(0, ".")
+from l0yaki.config import placeholder_problems
+p = placeholder_problems()
+if p:
+    print("configs/operator.yaml is not ready:\n  " + "\n  ".join(p)); sys.exit(2)
+PY
+WORK_ROOT="$(python3 -c "import re;t=open('configs/operator.yaml').read();print(re.search(r'^work_root:\s*(\S+)',t,re.M).group(1).strip('\"\''))")"
+PY="$WORK_ROOT/envs/rewrite/bin/python"
+[[ -x "$PY" ]] || { echo "environment missing: run ./setup.sh first"; exit 2; }
+export PYTHONPATH="$REPO"
+eval "$("$PY" -c "import shlex;from l0yaki.config import Config;[print(f'export {k}={shlex.quote(v)}') for k,v in Config().runtime_env().items()]")"
+mkdir -p "$TMPDIR" "$WORK_ROOT/logs"
+case "$CMD" in
+  run)    "$PY" -m l0yaki.cli run "$@" 2>&1 | tee -a "$WORK_ROOT/logs/run_$(date +%Y%m%d_%H%M%S).log" ;;
+  smoke|status|stop|check|fetch) exec "$PY" -m l0yaki.cli "$CMD" "$@" ;;
+  *) echo "unknown command $CMD"; exit 2 ;;
+esac

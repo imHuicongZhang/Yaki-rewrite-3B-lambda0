@@ -1,0 +1,115 @@
+# configs/release.yaml -- FIXED scientific and provenance configuration of the λ=0 completion run.
+#
+# Nothing in this file is an operator choice.  Operator values live ONLY in configs/operator.yaml
+# (copied from configs/operator.template.yaml).  Changing anything here changes the experiment;
+# `l0 run` records the sha256 of this file in state.json and refuses to resume a run that was
+# started under a different release.yaml.
+
+release: lambda0-3b-600m-v1
+
+experiment:
+  name: "KYS 3B / 600M pool -- DISAGREEMENT-AWARE source selection at lambda = 0"
+  lambda: 0.0                     # u = q + lambda*sqrt(v); lambda=0 -> u = q (float32, bit-identical)
+  # retention mode of the production DA arm (vendored kys3b.post.assemble.assemble_flat):
+  #   all status==2 pass-1 (wikipedia) outputs, then status==2 distill outputs ordered by
+  #   u DESC (stable sort over sorted-doc_id row order) until sum(rewritten_tokens+1) >= target,
+  #   last document kept whole; shortfall reported, never padded.
+  retention_mode: pass1_then_key
+  rewritten_target_train_tokens: 10000000000
+  source_selection_train_tokens: 20000000790        # the λ=0 selection (verified, not a target)
+  shared_base_train_tokens: 10000000186
+  epoch_tokens: 20000000000
+  seed: 42
+
+inputs:
+  hf_repo: wytro/3B-rewrite
+  repo_type: dataset
+  revision: __PINNED_AT_PUBLISH__                    # immutable commit sha, set by the publisher
+  sha256sums: manifests/SHA256SUMS                   # path inside the input repo
+
+model:
+  hf_repo: Qwen/Qwen2.5-7B-Instruct
+  revision: a09a35458c702b33eeacc393d103063234e8bc28  # = the .cache/huggingface metadata of the production local copy
+  dtype: bfloat16
+  sha256:
+    config.json: 7463bb0ea78315365e6c6b74de4e73bbcc8359dfb0c5a737584e077d42c0b03c
+    generation_config.json: 3a8f9087e486054c8a4a08dae2e5a3ba62e23da212b5b8c08bc42cb983c3459f
+    model.safetensors.index.json: 624bf7c47cd12468fdc16e38a47cf4f19e0415b859a223ba3c027eed2f0e1028
+    tokenizer.json: c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539
+    tokenizer_config.json: 5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583   # carries the chat template
+    vocab.json: ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910
+    merges.txt: 599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3
+    LICENSE: 832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e
+    model-00001-of-00004.safetensors: a1333e6293854747c481288ea83b348226af178dd565c49b6f9495ba1966aba7
+    model-00002-of-00004.safetensors: f5d25a2772cb825164a2a2c0fb6d51a87e282abf21e4dd75bc5cfb3cd0ea6185
+    model-00003-of-00004.safetensors: 8efdec4c1bc12317ae1a38dc42b595ce777738a64deea3fcb8a0a91381bcdfd5
+    model-00004-of-00004.safetensors: 1a72d403cdf0c1ec3cb7f289f17b394a01e64394c2e9b3c0f94dbce3faf879bd
+
+llama2_tokenizer:                                    # counting AND final tokenization (shipped in the input repo)
+  input_dir: tokenizer/llama2
+  sha256:
+    tokenizer.json: 81bb383c6138159665cd350a59fbcb5aa1fe65712cf5ed9b6481bc802cdbd8e5
+    tokenizer_config.json: 2bffa41435e22dde97e37b2c5b97e13dbfcd1e41e921f2051bef14623b474fc2
+    tokenizer_report.json: 4dcd1212911e7acfd59068eab1b96ed8077584fecded75fe0335035d9913c8c1
+  vocab_size: 32000
+  count_recipe: "len(tok(text, add_special_tokens=False).input_ids); '' -> 0"
+  train_length: "tokens_llama2 + 1 per document (the +1 is the </s> EOS datatrove appends; NO BOS)"
+  final_tokenization:
+    tool: vendor/nanotron_f9dee35d/tools/preprocess_data_parquet.py   # datatrove DocumentTokenizer
+    eos_token: "</s>"                                                  # id 2, appended after every document
+    bos: none                                                          # datatrove replaces the post-processor
+    shuffle_documents: false
+    empty_text_documents: skipped by datatrove (contribute 0 tokens; recorded and asserted)
+
+generation:                                          # == vendor/kys3b_c593e44/configs/vllm.yaml (asserted at load)
+  prompts:
+    p1:
+      file: vendor/kys3b_c593e44/prompts/wikipedia_style_rephrasing_grounded.md
+      md5: bca104fe6e298615e5ccb9c9c747073b
+      sha256: b83360f326a0f41834b48d2248344be29aaf4c3fa051dea3e81b539a8201d179
+      templated_overhead: 150
+      source_prompt_label: wikipedia
+    distill:
+      file: vendor/kys3b_c593e44/prompts/distill/distill_prompt.txt
+      md5: 538700534e99d5e80b268fd9b2408b48
+      sha256: b2e5ed20f5a6f0f9fda38d27abfbb32dd296abe7e161d711a41a434a7b325e41
+      templated_overhead: 185
+      source_prompt_label: distill
+  both_passes_read: ORIGINAL source text (distill never reads pass-1 output)
+  engine: {tensor_parallel_size: 1, dtype: bfloat16, gpu_memory_utilization: 0.85, max_model_len: 32768}
+  sampling: {temperature: 0, top_p: 1.0, max_tokens: 4096}   # per doc: max_tokens = max(1, min(4096, 32768 - n_in))
+  input_drop: {p1: 30720, distill: 28672}                    # status 0 when templated Qwen input > drop
+  rows_per_shard: 10000
+  claim_stale_seconds: 1800
+  heartbeat_seconds: 300
+
+runtime:                                             # production runtime (logs of array 1062973)
+  python: "3.11"
+  vllm: "0.22.0"
+  torch: "2.11.0"          # CUDA 13.0 build (torch.version.cuda == '13.0'); vLLM main CUDA 13.0
+  transformers: "4.57.6"
+  lock_file: requirements/runtime.lock.txt
+  min_nvidia_driver_major: 580                       # CUDA 13.x minor-version compatibility (R580+)
+  forbid_quantization: true                          # bf16 weights, no FP8/FP4, kv_cache_dtype auto
+
+final:
+  shuffle: {seed: 42, n_buckets: 16, rows_per_out_shard: 500000}   # production DA: n_buckets 16, 54 parts
+  base_dir_name: shared-base-10B
+  strategy_dir_name: strategy
+
+expected:                                            # verified at preparation time; asserted by the pipeline
+  lambda0_docs: 10236834
+  lambda0_doc_ids_sha256: 192569dd3dd541cbc667dacebe4d102fe2e68cffafa0fefea1013a69e8675075
+  shared_base_docs: 10527887
+  lambda0_text_shards: 1024
+
+production_effective_engine:                         # read from the 242 engine starts of array 1062973 (vLLM 0.22.0)
+  attention_backend_h100_h200: FLASH_ATTN            # FA3 sm_90a; NOT available on Blackwell (sm_100) -> vLLM selects another backend
+  max_num_batched_tokens: 16384
+  enable_prefix_caching: true
+  enable_chunked_prefill: true
+  kv_cache_dtype: auto
+  quantization: null
+  cudagraph_mode: FULL_AND_PIECEWISE
+  generation_config_merge: "explicit SamplingParams; only generation_config eos_token_id [151645, 151643] merged as stop ids; repetition_penalty 1.0, top_k 0"
+  must_match_on_gb200: [max_num_batched_tokens, enable_prefix_caching, enable_chunked_prefill, kv_cache_dtype, quantization, dtype]
