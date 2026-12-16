@@ -51,3 +51,46 @@ def test_mock_backend_cannot_write_production_namespace(cfg):
 
     with pytest.raises(RuntimeError, match="mock backend"):
         run_worker(cfg, Layout(cfg, "run"), "mock")
+
+
+def test_fetch_retries_rate_limits_but_not_real_errors(monkeypatch):
+    import l0yaki.fetch as f
+
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RuntimeError("429 Client Error: Too Many Requests for url: https://huggingface.co/api/...")
+        return "ok"
+
+    assert f._download_with_retry("t", flaky) == "ok" and calls["n"] == 3
+    with pytest.raises(RuntimeError, match="401"):
+        f._download_with_retry("t", lambda: (_ for _ in ()).throw(RuntimeError("401 Unauthorized")))
+
+
+def test_fetch_treats_silent_partial_snapshot_as_transient(monkeypatch, tmp_path):
+    """huggingface_hub returns a partial local_dir on 429 without raising; fetch must retry, not verify garbage."""
+    import huggingface_hub
+    import l0yaki.fetch as f
+    from l0yaki.config import Config
+
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    cfg = Config(work_root_override=str(tmp_path), mock=True)
+    dest = cfg.paths.inputs
+    n = {"calls": 0}
+
+    def fake_snapshot(**kw):
+        n["calls"] += 1
+        (dest / "manifests").mkdir(parents=True, exist_ok=True)
+        if n["calls"] >= 2:
+            (dest / "a.bin").write_bytes(b"x")
+        if n["calls"] >= 1:
+            import hashlib
+            (dest / "manifests/SHA256SUMS").write_text(hashlib.sha256(b"x").hexdigest() + "  a.bin\n")
+        return str(dest)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot)
+    r = f.fetch_inputs(cfg)
+    assert n["calls"] == 2 and r["files"] == 1

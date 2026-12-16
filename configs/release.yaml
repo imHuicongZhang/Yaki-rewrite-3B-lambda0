@@ -24,7 +24,7 @@ experiment:
 inputs:
   hf_repo: wytro/3B-rewrite
   repo_type: dataset
-  revision: __PINNED_AT_PUBLISH__                    # immutable commit sha, set by the publisher
+  revision: 81af93f545b43fcb869ede2535c6821adf3f5552   # commit that added INPUTS_READY.json (data verified at 59901dc7)
   sha256sums: manifests/SHA256SUMS                   # path inside the input repo
 
 model:

@@ -56,7 +56,7 @@ Statuses 0 and 1 are completed attempts and are never retained, exactly as in pr
 
 | stage | what | key checks |
 |---|---|---|
-| fetch | `snapshot_download` of the inputs at the **pinned commit**; Qwen2.5-7B-Instruct at `a09a35458c702b33eeacc393d103063234e8bc28` | every file sha256 against `manifests/SHA256SUMS` / `release.yaml`; inputs set read-only |
+| fetch | `snapshot_download` of `wytro/3B-rewrite` at the **pinned commit** `81af93f5…` (3,207 data files, 39.4 GB); Qwen2.5-7B-Instruct at `a09a35458c702b33eeacc393d103063234e8bc28` | every file sha256 against `manifests/SHA256SUMS` / `release.yaml`; inputs set read-only |
 | smoke gate | needs a passed `./run.sh smoke` under the same `release.yaml` and vLLM/torch/transformers | refuses otherwise |
 | generate | one worker per GPU; units = (pass, 10k-doc shard) claims in shared storage | engine kwargs exactly production's; effective defaults read back and compared; `quantization=None`; bf16 |
 | validate_generation | every unit present, task hash matches, rows = input rows | |

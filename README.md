@@ -4,7 +4,7 @@ This repository finishes the **λ=0 rewritten corpus** for the *Know Your Source
 
 ## What it does
 
-Inputs are pinned to a commit of the HF dataset `wytro/3B-rewrite`, which is read-only here.
+Inputs are pinned to commit `81af93f545b43fcb869ede2535c6821adf3f5552` of the HF dataset `wytro/3B-rewrite`, which is read-only here. Your HF account needs read access to it.
 
 1. **Generate:** rewrite the 545,569 documents that were never rewritten, with both production prompts. Qwen2.5-7B-Instruct, bf16, greedy decoding, the production prompts byte-for-byte, and distill applied to the **original** text.
 2. **Merge:** combine the new outputs with the 9.69M production rewrites already in the package.
