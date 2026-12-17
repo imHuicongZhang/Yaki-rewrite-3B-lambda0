@@ -236,6 +236,8 @@ class Config:
             raise ConfigError(f"output_private must be YAML true or false (unquoted), got {o['output_private']!r}")
         if o.get("launcher", "local") not in ("local", "slurm"):
             raise ConfigError(f"launcher must be local or slurm, got {o.get('launcher')!r}")
+        if not isinstance(o.get("allow_production", False), bool):
+            raise ConfigError(f"allow_production must be YAML true or false (unquoted), got {o.get('allow_production')!r}")
         cw = o.get("cpu_workers", "auto")
         if not (cw in (None, "auto") or (isinstance(cw, int) and not isinstance(cw, bool) and cw >= 1)):
             raise ConfigError(f"cpu_workers must be auto or a positive integer, got {cw!r}")

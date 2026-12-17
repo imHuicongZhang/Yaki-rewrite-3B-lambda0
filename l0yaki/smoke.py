@@ -158,6 +158,9 @@ def _run_smoke(cfg: Config, lay: Layout, backend: str, attempt: str) -> dict:
             ck(f"{p}_length_ratio_per_doc", outside <= 1,
                f"{outside} of {len(ratios)} outside [0.33, 3] (<= 1 allowed); min {min(ratios):.2f} max {max(ratios):.2f}")
             ck(f"{p}_length_ratio_median", 0.75 <= med <= 1.33, f"median {med:.3f}")
+        else:                       # never silently skipped: no comparable status-2 pair is itself a failure
+            ck(f"{p}_length_ratio_per_doc", False, "no fixture is status 2 both here and in production")
+            ck(f"{p}_length_ratio_median", False, "no fixture is status 2 both here and in production")
         if p == "p1":
             here = np.mean([r["rewritten"].startswith(WIKI_PREFIX) for r in t if r["status"] == 2] or [0])
             ref = np.mean([by[r["doc_id"]]["ref_p1_rewritten"].startswith(WIKI_PREFIX) for r in t
@@ -179,15 +182,30 @@ def _run_smoke(cfg: Config, lay: Layout, backend: str, attempt: str) -> dict:
                fixtures=len(fx), runtime=eng.get("runtime"), device_class=_device_class(eff),
                engine_binding=_engine_binding(eff), host=socket.gethostname(),
                note="smoke outputs live only under the smoke namespace and are never merged")
+    missing = sorted(set(REQUIRED_CHECKS) - {c["check"] for c in checks})
+    if missing:
+        checks.append(dict(check="required_checks_present", ok=False, detail=f"missing {missing}"))
+        out["passed"] = passed = False
     from kys3b.io import atomic_write_json
 
     from .runlayout import inventory
 
     atomic_write_json(out, lay.d("reports") / "SMOKE_REPORT.json")
     if passed:
-        files = [lay.gen_out(p, 0) for p in ("p1", "distill")] + [lay.gen_sidecar(p, 0) for p in ("p1", "distill")]
-        lay.mark_stage("smoke_passed", out, inventory(files + [lay.root / "reports" / "SMOKE_REPORT.json"], lay.root))
+        lay.mark_stage("smoke_passed", out, inventory([lay.root / r for r in required_artifacts()], lay.root))
     return out
+
+
+PASS_CHECKS = ("output_exists", "rows", "templated_input_len_exact", "drop_rule", "status_agreement", "llama2_recount",
+               "length_ratio_per_doc", "length_ratio_median", "strip")
+REQUIRED_CHECKS = ("worker_started_engine", "effective_engine_matches_production", "attention_backend_recorded",
+                   "single_runtime", "p1_preamble_rate") + tuple(f"{p}_{c}" for p in ("p1", "distill") for c in PASS_CHECKS)
+
+
+def required_artifacts() -> list[str]:
+    """Relative to the smoke namespace root: the evidence a pass must carry, every file sha256-bound."""
+    return (["reports/SMOKE_REPORT.json"] + [f"generation/{p}/shard_00000.{e}" for p in ("p1", "distill")
+                                              for e in ("parquet", "json")])
 
 
 BINDING_KEYS = ("tensor_parallel_size", "max_model_len", "gpu_memory_utilization", "max_num_batched_tokens",
@@ -220,7 +238,7 @@ def smoke_gate(cfg: Config, engine: dict | None = None, runtime: dict | None = N
     if att.get("status") != "passed":
         raise SmokeGateError(f"no passing on-device smoke test: latest attempt {att.get('attempt_id', '?')[:8]} is "
                              f"{att.get('status')!r} (failed or interrupted)." + fix)
-    probs = lay.stage_problems("smoke_passed")
+    probs = lay.stage_problems("smoke_passed", deep=True)       # sha256 of every inventoried file, not just sizes
     if probs:
         raise SmokeGateError(f"no passing on-device smoke test: record not trusted ({'; '.join(probs)[:300]})." + fix)
     rec = lay.raw_record("smoke_passed")
@@ -228,6 +246,10 @@ def smoke_gate(cfg: Config, engine: dict | None = None, runtime: dict | None = N
         raise SmokeGateError("no passing on-device smoke test: the record is not an on-device (vLLM) pass." + fix)
     if rec.get("attempt_id") != att.get("attempt_id"):
         raise SmokeGateError("no passing on-device smoke test: the pass belongs to an older attempt." + fix)
+    bad = evidence_problems(lay, rec)
+    if bad:
+        raise SmokeGateError(f"no passing on-device smoke test: the evidence is incomplete or inconsistent "
+                             f"({'; '.join(bad)[:400]})." + fix)
     if runtime is None:
         code = ("import json,torch,vllm,transformers;print(json.dumps(dict(vllm=vllm.__version__,torch=torch.__version__,"
                 "torch_cuda=torch.version.cuda,transformers=transformers.__version__)))")
@@ -244,3 +266,47 @@ def smoke_gate(cfg: Config, engine: dict | None = None, runtime: dict | None = N
                     if rec.get("engine_binding", {}).get(k) != v}
             raise SmokeGateError(f"effective engine/attention backend differ from the smoke test: {diff}." + fix)
     return rec
+
+
+def evidence_problems(lay: Layout, rec: dict) -> list[str]:
+    """The smoke evidence itself, cross-checked: the required files are all in the (hash-verified) inventory, the
+    report says what the record says, every required check is present and ok, and both passes' outputs and
+    sidecars belong to this attempt, runtime and backend."""
+    bad = []
+    arts = rec.get("artifacts") or {}
+    for r in required_artifacts():
+        if r not in arts:
+            bad.append(f"{r} is not in the record's inventory")
+    if bad:
+        return bad
+    try:
+        rep = json.loads((lay.root / "reports/SMOKE_REPORT.json").read_text())
+    except ValueError:
+        return ["SMOKE_REPORT.json is not valid JSON"]
+    for k in ("passed", "backend", "attempt_id", "runtime", "device_class", "engine_binding", "checks", "fixtures"):
+        if rep.get(k) != rec.get(k):
+            bad.append(f"report {k} != record")
+    if rep.get("passed") is not True:
+        bad.append("report says passed != true")
+    checks = {c.get("check"): c for c in rep.get("checks") or [] if isinstance(c, dict)}
+    failed = sorted(k for k, c in checks.items() if c.get("ok") is not True)
+    if failed:
+        bad.append(f"checks not ok: {failed[:6]}")
+    missing = sorted(set(REQUIRED_CHECKS) - set(checks))
+    if missing:
+        bad.append(f"required checks missing: {missing[:6]}")
+    for p in ("p1", "distill"):
+        o, sc = lay.gen_out(p, 0), lay.gen_sidecar(p, 0)
+        try:
+            side = json.loads(sc.read_text())
+        except ValueError:
+            bad.append(f"{p} sidecar is not valid JSON")
+            continue
+        want = dict(pass_name=p, shard=0, backend="vllm", runtime=rec.get("runtime"), smoke_attempt=rec.get("attempt_id"),
+                    sha256=sha256_file(o), rows=pq.ParquetFile(o).metadata.num_rows)
+        for k, v in want.items():
+            if side.get(k) != v:
+                bad.append(f"{p} sidecar {k}={str(side.get(k))[:40]!r} != {str(v)[:40]!r}")
+        if want["rows"] != rec.get("fixtures"):
+            bad.append(f"{p} output has {want['rows']} rows for {rec.get('fixtures')} fixtures")
+    return bad

@@ -10,8 +10,10 @@ A stage record (<ns>/_stages/<stage>.json) is trusted only if ALL of these still
   * every upstream stage record it was built from still has the same content digest
   * the post-processing runtime (pyarrow/numpy/tokenizers/datatrove/... versions) is unchanged
   * every artifact it lists exists with the recorded size (quick) -- and sha256 (deep, before publishing)
-An untrusted record is moved to _stages/invalid/ (never deleted) and only that stage is recomputed; if the
-recomputation reproduces identical content, downstream records stay valid and are not redone.
+An untrusted record is moved to _stages/invalid/ (never deleted), artifacts that no longer match it are moved to
+_quarantine/<time>/ (never deleted, never resumed from), and only that stage is recomputed; if the recomputation
+reproduces identical content, downstream records stay valid and are not redone.  `./run.sh` checks every record
+DEEPLY (sha256 of every artifact) before anything consumes it.
 """
 from __future__ import annotations
 
@@ -202,37 +204,63 @@ class Layout:
         for dep, dig in b["upstream"].items():
             if dig is None or rec.get("upstream", {}).get(dep) != dig:
                 probs.append(f"upstream {dep} changed or missing since this stage was recorded")
+        if not isinstance(rec.get("artifacts"), dict):
+            probs.append("no artifact inventory")
+        bad = self.artifact_problems(name, deep=deep)
+        if bad:
+            probs.append(f"{len(bad)} artifact problem(s), e.g. {[f'{k} {r}' for r, k in bad[:5]]}")
+        return probs
+
+    def artifact_problems(self, name: str, deep: bool = False) -> list[tuple[str, str]]:
+        """[(rel, 'missing'|'size changed'|'content changed')] for the artifacts the record of `name` lists."""
+        rec = self.raw_record(name) or {}
         arts = rec.get("artifacts")
         if not isinstance(arts, dict):
-            probs.append("no artifact inventory")
-            arts = {}
+            return []
 
         def one(item):
             rel, (size, sha) = item
             p = self.root / rel
             if not p.is_file():
-                return f"missing {rel}"
+                return rel, "missing"
             if p.stat().st_size != size:
-                return f"size changed {rel}"
-            if deep and sha256_file(p) != sha:
-                return f"content changed {rel}"
+                return rel, "size changed"
+            if deep and sha256_file(p) != sha:      # never cached: a same-size edit with a restored mtime is caught
+                return rel, "content changed"
             return None
 
         with ThreadPoolExecutor(16 if deep else 4) as ex:
-            bad = [x for x in ex.map(one, arts.items()) if x]
-        if bad:
-            probs.append(f"{len(bad)} artifact problem(s), e.g. {bad[:5]}")
-        return probs
+            return sorted(x for x in ex.map(one, arts.items()) if x)
+
+    def quarantine(self, rels, why: str) -> Path | None:
+        """Move files (relative to the namespace root) to _quarantine/<time>/ -- kept for inspection, never
+        deleted, and never again found where a stage would resume from them."""
+        rels = [r for r in rels if (self.root / r).exists()]
+        if not rels:
+            return None
+        q = self.d("_quarantine", f"{time.strftime('%Y%m%dT%H%M%S')}.{os.getpid()}")
+        for r in rels:
+            dst = q / r
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(self.root / r, dst)
+        (q / "WHY.txt").write_text(why + "\n" + "\n".join(rels) + "\n")
+        self.log(f"quarantined {len(rels)} file(s) to {q.relative_to(self.root)}: {why}")
+        return q
 
     def stage_done(self, name: str, deep: bool = False) -> dict | None:
         """The record if it is trusted, else None (callers that need the reason use stage_problems)."""
         return self.raw_record(name) if not self.stage_problems(name, deep=deep) else None
 
-    def invalidate(self, name: str, why: list[str]) -> Path | None:
-        """Move an untrusted record aside (kept for forensics) so only this stage is recomputed."""
+    def invalidate(self, name: str, why: list[str], quarantine_changed: bool = True) -> Path | None:
+        """Move an untrusted record aside (kept for forensics) so only this stage is recomputed.  Artifacts whose
+        size or content no longer match it are quarantined first, so the recomputation can neither resume from
+        them nor be trapped by them (e.g. a resumable step that refuses an existing, inconsistent output)."""
         p = self._record_path(name)
         if not p.exists():
             return None
+        if quarantine_changed:
+            changed = [r for r, k in self.artifact_problems(name, deep=True) if k != "missing"]
+            self.quarantine(changed, f"stage {name}: artifacts no longer match their record")
         dst = self.d("_stages", "invalid") / f"{name}.{time.strftime('%Y%m%dT%H%M%S')}.{os.getpid()}.json"
         os.replace(p, dst)
         dst.with_suffix(".why.txt").write_text("\n".join(why) + "\n")

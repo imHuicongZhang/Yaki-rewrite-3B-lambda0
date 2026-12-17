@@ -198,7 +198,7 @@ def test_ready_parent_guard_refuses_concurrent_push(run_state):
     (lambda hub, cfg: (hub.create_repo("yaki/kys-l0-final", private=True),
                        hub.push_foreign("yaki/kys-l0-final", "data/shuffled/part_77777.parquet")), "not part of this export"),
     (lambda hub, cfg: (hub.create_repo("yaki/kys-l0-final", private=True),
-                       hub.push_foreign("yaki/kys-l0-final", "READY.json", b'{"sums_sha256": "other"}')), "different export"),
+                       hub.push_foreign("yaki/kys-l0-final", "READY.json", b'{"sums_sha256": "other"}')), "not hold exactly this export"),
 ])
 def test_upload_identity_scope_visibility_and_foreign_data_refused(run_state, mutate, match):
     from l0yaki.upload import PublishError, upload
@@ -289,18 +289,7 @@ def test_controller_lock_excludes_second_controller_and_reclaims_dead_one(tmp_pa
 
 # =============================================================== 4. smoke attempts
 def _pass_smoke(cfg, eff, runtime):
-    from l0yaki.smoke import _device_class, _engine_binding, begin_attempt, end_attempt
-
-    lay = Layout(cfg, "smoke")
-    a = begin_attempt(lay)
-    f = lay.root / "reports/SMOKE_REPORT.json"
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text("{}")
-    lay.mark_stage("smoke_passed", dict(passed=True, backend="vllm", attempt_id=a, runtime=runtime,
-                                        device_class=_device_class(eff), engine_binding=_engine_binding(eff)),
-                   inventory([f], lay.root))
-    end_attempt(lay, a, "passed", None)
-    return lay
+    return fakes.fake_smoke_pass(cfg, eff, runtime)
 
 
 EFF = dict(tensor_parallel_size=1, max_model_len=32768, gpu_memory_utilization=0.85, max_num_batched_tokens=16384,

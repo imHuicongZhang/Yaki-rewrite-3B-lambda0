@@ -95,16 +95,27 @@ def cmd_run(a) -> int:
     lay = Layout(cfg, ns)
 
     def need(name):
-        """True if `name` must be (re)computed; an untrusted record is moved aside first."""
-        probs = lay.stage_problems(name)
+        """True if `name` must be (re)computed.  The check is DEEP (sha256 of every artifact) because a later stage
+        may consume these files; an untrusted record is moved aside and its changed artifacts quarantined first."""
+        probs = lay.stage_problems(name, deep=True)
         if not probs:
             return False
         if probs != ["missing"]:
             lay.invalidate(name, probs)
         return True
 
+    if not a.mock and cfg.operator.get("allow_production") is not True:
+        print("PRODUCTION IS NOT ENABLED: configs/operator.yaml has allow_production: false.\n"
+              "  1. ./run.sh smoke   on one GPU of the production type, and review <WORK_ROOT>/smoke/reports/SMOKE_REPORT.json\n"
+              "  2. only then set allow_production: true and run ./run.sh", file=sys.stderr)
+        return 3
     try:
         with lay.controller():
+            if not a.mock and not a.no_upload and not a.until:
+                from . import upload as _up
+
+                pf = _up.preflight(cfg)   # read-only: login, namespace, confirmed write grant, visibility, foreign data
+                lay.log(f"upload destination checked (read-only): {pf}")
             if not a.mock:
                 from .fetch import fetch_all
 
@@ -188,7 +199,8 @@ def main(argv=None) -> int:
         if name == "fetch":
             p.add_argument("--verify-only", action="store_true")
         if name == "run":
-            p.add_argument("--no-upload", action="store_true")
+            p.add_argument("--no-upload", action="store_true",
+                           help="build and validate the corpus without publishing (no HF write token needed)")
             p.add_argument("--until", choices=STOP_ORDER, default=None)
             p.add_argument("--inline-workers", type=int, default=0, help="mock only: run N workers in-process")
             p.add_argument("--max-units", type=int, default=None, help="mock only: units per inline worker")

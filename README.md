@@ -18,13 +18,31 @@ Inputs are pinned to commit `81af93f545b43fcb869ede2535c6821adf3f5552` of the HF
 
 ## Quick start
 
+> **Do not use a default clone.** The repository's default branch `main` is the older, unfixed version. Clone the
+> reviewed branch explicitly and check the commit you were given:
+
 ```bash
-git clone https://github.com/imHuicongZhang/Yaki-rewrite-3B-lambda0 && cd Yaki-rewrite-3B-lambda0
-cp configs/operator.template.yaml configs/operator.yaml   # fill in the <PLACEHOLDERS>
-export HF_TOKEN=...     # or a normal `hf auth login`; never put a token in any file of this repo
+git clone --branch fix/audit-20261216-followup --single-branch \
+    https://github.com/imHuicongZhang/Yaki-rewrite-3B-lambda0 && cd Yaki-rewrite-3B-lambda0
+git log -1 --format=%H            # must equal the reviewed commit named in the handoff message
+cp configs/operator.template.yaml configs/operator.yaml   # fill in the <PLACEHOLDERS>; keep allow_production: false
+```
+
+**Step 1: setup and a bounded one-GPU smoke test** (needs read access to the input dataset; no write token):
+
+```bash
+hf auth login         # as yourself; never put a token in any file of this repo
 ./setup.sh            # checks the host, builds <WORK_ROOT>/envs/rewrite, downloads and verifies inputs and model
-./run.sh smoke        # on-device smoke test of both prompts (required before production)
+./run.sh smoke        # on-device smoke test of both prompts on ONE GPU; review <WORK_ROOT>/smoke/reports/SMOKE_REPORT.json
+```
+
+**Step 2: production**, only after the smoke test passed and was reviewed. Set `allow_production: true` in
+`configs/operator.yaml` (until then `./run.sh` refuses to start). With upload enabled (the default) the destination is
+checked read-only first: login, namespace, a confirmed write grant, visibility, no foreign files.
+
+```bash
 ./run.sh              # the whole pipeline; re-run the same command to resume after any interruption
+./run.sh --no-upload  # alternatively: build and validate the corpus without publishing (no write token needed)
 ./run.sh status       # progress, workers, failures, next action (also in <WORK_ROOT>/STATUS.md)
 ./run.sh stop         # stop this host's workers; ./run.sh resumes
 ```
@@ -38,6 +56,7 @@ export HF_TOKEN=...     # or a normal `hf auth login`; never put a token in any 
 | `work_root: <WORK_ROOT>` | One directory with ≥400 GB free. Everything (environment, inputs, model, caches, outputs, logs) goes under it. |
 | `gpus: "<GPU_IDS>"` | e.g. `"0,1,2,3"`. Ordinals **within your allocation**: if `CUDA_VISIBLE_DEVICES` is set (by Slurm or by you, indices or UUIDs), `0` means its first entry. One single-GPU worker per id (tensor parallel is always 1). |
 | `output_repo: <YAKI_HF_NAMESPACE>/<OUTPUT_DATASET_NAME>` | Your HF dataset repo for the final corpus: in your own namespace or one of your orgs, never the input repo. An existing repo must hold nothing but this export. |
+| `allow_production: false` | The production switch. `./run.sh` refuses to start until it is `true`; set it only after the smoke test passed and was reviewed. `./run.sh smoke` never needs it. |
 | `output_private: <true_or_false>` | Required, an unquoted YAML boolean. Used when the repo is created; an existing repo must already have this visibility (the tool never changes it). |
 | `launcher`, `slurm.*`, `cpu_workers`, `wandb` | Optional. Local processes by default, or a Slurm array. |
 

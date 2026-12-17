@@ -295,7 +295,8 @@ def process_unit(*, lay, cfg, pass_name, shard, backend, llm, qtok, ltok, templa
         input=str(src.relative_to(lay.cfg.paths.work)), input_sha256=sha256_file(src), backend=backend,
         runtime=runtime, status_counts=sc, output_tokens=int(sum(rtok)),
         input_tokens_kept=int(sum(n_in_all[j] for j in keep)), host=socket.gethostname(), pid=os.getpid(),
-        cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"), finished=time.strftime("%Y-%m-%dT%H:%M:%S"),
+        cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"), smoke_attempt=os.environ.get("L0_SMOKE_ATTEMPT"),
+        finished=time.strftime("%Y-%m-%dT%H:%M:%S"),
     ), lay.gen_sidecar(pass_name, shard))
     return sc, int(sum(rtok))
 

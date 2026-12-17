@@ -34,6 +34,12 @@ gpus: "<GPU_IDS>"
 output_repo: <YAKI_HF_NAMESPACE>/<OUTPUT_DATASET_NAME>
 output_private: <true_or_false>
 
+# Production switch.  Keep false for setup and `./run.sh smoke`.  `./run.sh` (production generation on all GPUs,
+# post-processing, upload) refuses to start until you set it to true -- do that only after the one-GPU smoke test
+# passed and its report (<WORK_ROOT>/smoke/reports/SMOKE_REPORT.json) was reviewed.  The smoke test itself never
+# needs it, and never needs a write token.  Write true or false WITHOUT quotes.
+allow_production: false
+
 # How workers are started.  `local` (default) starts one background process per GPU on this
 # machine.  Use `slurm` only if your GPUs must be requested through Slurm; then fill the block.
 launcher: local

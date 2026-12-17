@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ONE resumable run command:
-#   ./run.sh            production pipeline (requires a passed smoke test); safe to re-run after any interruption
+#   ./run.sh            production pipeline (requires allow_production: true and a passed smoke test); safe to re-run
+#   ./run.sh --no-upload   the same, without publishing (no HF write token needed)
 #   ./run.sh smoke      on-device smoke test of both prompts (namespace smoke/, never merged)
 #   ./run.sh status     STATUS.md: stages, generation units, live workers, claims, last error
 #   ./run.sh stop       stop this host's workers
@@ -8,7 +9,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")" && pwd)"
 cd "$REPO"
-CMD="${1:-run}"; shift || true
+if [[ $# -eq 0 || "$1" == -* ]]; then CMD=run; else CMD="$1"; shift; fi   # ./run.sh --no-upload == ./run.sh run --no-upload
 python3 - <<'PY' || exit 2
 import sys; sys.path.insert(0, ".")
 from l0yaki.config import placeholder_problems

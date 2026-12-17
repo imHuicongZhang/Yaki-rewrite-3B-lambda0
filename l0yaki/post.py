@@ -65,6 +65,33 @@ def selection(lay: Layout):
             ("doc_id", "train_tokens", "ft", "fw", "mb", "u_lambda0", "group", "text_shard")}
 
 
+def selection_slices(lay, sel=None) -> list:
+    """The AUTHORITATIVE per-shard doc_id order: λ0 shard k = the selection rows with text_shard == k, in
+    selection (sorted doc_id) order.  Every positional mask is applied only after a shard's doc_ids were
+    compared with this, element by element."""
+    sel = sel if sel is not None else selection(lay)
+    ts = sel["text_shard"].astype(np.int64)
+    K = n_text_shards(lay)
+    check(ts.size == sel["doc_id"].size and bool((np.diff(ts) >= 0).all()), "selection text_shard is not contiguous")
+    check(int(ts.min()) == 0 and int(ts.max()) == K - 1, f"selection covers shards {ts.min()}..{ts.max()}, expected 0..{K - 1}")
+    check(np.unique(sel["doc_id"]).size == sel["doc_id"].size, "selection has duplicate doc_ids")
+    bounds = np.searchsorted(ts, np.arange(K + 1))
+    return [sel["doc_id"][bounds[k]: bounds[k + 1]].astype(np.int64) for k in range(K)]
+
+
+def check_ids(got, want, what: str) -> None:
+    """Exact per-row doc_id equality (catches substitutions, swaps, omissions, duplicates, count-preserving edits)."""
+    got = np.asarray(got, dtype=np.int64)
+    if got.size == want.size and bool(np.array_equal(got, want)):
+        return
+    n = min(got.size, want.size)
+    diff = np.flatnonzero(got[:n] != want[:n])
+    first = int(diff[0]) if diff.size else n
+    raise StageError(f"{what}: doc_id order differs from the selection ({got.size} rows, expected {want.size}; "
+                     f"first difference at row {first}: got {got[first] if first < got.size else None}, "
+                     f"expected {want[first] if first < want.size else None}). The file is not trusted.")
+
+
 def n_text_shards(lay):
     return int(lay.cfg.release["expected"]["lambda0_text_shards"]) if not lay.is_mock else \
         len(list((lay.inputs / "lambda0/reusable/p1").glob("part_*.parquet")))
@@ -133,25 +160,30 @@ def _gen_index(lay):
 
 
 def _merge_one(args):
-    work, ns, k, mock, up = args
+    work, ns, k, mock, up, want = args
     cfg = Config(work_root_override=work, mock=mock) if mock else Config()
     lay = Layout(cfg, ns)
     from kys3b.io import atomic_write_json, atomic_write_table
 
     inv = pq.read_table(lay.inputs / f"manifests/inventory/part_{k:05d}.parquet")
     ids = inv.column("doc_id").to_numpy()
+    check_ids(ids, want, f"inventory part {k}")
     res = {}
     for p in PASSES:
         dest = lay.d("merged", p) / f"shard_{k:05d}.parquet"
         side = dest.with_suffix(".json")
         if dest.exists() and side.exists():
-            old = json.loads(side.read_text())
-            if old.get("upstream") == up and old.get("sha256") == sha256_file(dest):
+            try:
+                old = json.loads(side.read_text())
+            except ValueError:
+                old = {}
+            if old.get("upstream") == up and old.get("sha256") == sha256_file(dest) and np.array_equal(
+                    pq.read_table(dest, columns=["doc_id"]).column(0).to_numpy(), ids):
                 res[p] = old
-                continue      # built from the SAME generation record: reuse
-        for f in (dest, side):  # stale or torn: rebuilt below (derived data, recomputable)
-            if f.exists():
-                f.unlink()
+                continue      # built from the SAME generation record and still exactly right: reuse
+        # stale, torn or inconsistent: quarantined (never deleted, never resumed from) and rebuilt below
+        lay.quarantine([f.relative_to(lay.root).as_posix() for f in (dest, side) if f.exists()],
+                       f"merged {p}/{k}: not reusable (built from another generation record, torn, or altered)")
         task = np.array(inv.column(f"{p}_task").to_pylist())
         reu = pq.read_table(lay.inputs / f"lambda0/reusable/{p}/part_{k:05d}.parquet")
         rid = reu.column("doc_id").to_numpy()
@@ -206,11 +238,13 @@ _GEN_INDEX: list = []
 
 
 def merge(cfg: Config, lay: Layout) -> dict:
-    up = record_digest(lay.require("generation_validated"))
+    up = record_digest(lay.require("generation_validated", deep=True))
     K = n_text_shards(lay)
+    want = selection_slices(lay)
     agg = {p: dict(rows=0, reused=0, generated=0, status_0_1_2=[0, 0, 0]) for p in PASSES}
     with _pool(cfg.cpu_workers()) as ex:
-        for k, r in ex.map(_merge_one, [(str(cfg.paths.work), lay.ns, k, lay.is_mock, up) for k in range(K)], chunksize=4):
+        for k, r in ex.map(_merge_one, [(str(cfg.paths.work), lay.ns, k, lay.is_mock, up, want[k]) for k in range(K)],
+                                    chunksize=4):
             for p in PASSES:
                 for key in ("rows", "reused", "generated"):
                     agg[p][key] += r[p][key]
@@ -226,7 +260,7 @@ def merge(cfg: Config, lay: Layout) -> dict:
 
 # =========================================================================== 3. strip
 def _strip_one(args):
-    work, ns, k, mock = args
+    work, ns, k, mock, want = args
     cfg = Config(work_root_override=work, mock=mock) if mock else Config()
     lay = Layout(cfg, ns)
     from kys3b.post.strip import strip_shard
@@ -239,7 +273,15 @@ def _strip_one(args):
         dest = lay.d("stripped", p) / f"shard_{k:05d}.parquet"
         # an existing output is re-verified by strip_shard itself (doc_id, status, text == rule(raw), counts)
         # setting name only selects the rule: any non-WRAP arm -> wiki rule for p1, distill rule for distill
-        r = strip_shard(src, dest, "disagreement-aware", p, ltok)
+        check_ids(pq.read_table(src, columns=["doc_id"]).column(0).to_numpy(), want, f"merged/{p}/shard_{k:05d}")
+        try:
+            r = strip_shard(src, dest, "disagreement-aware", p, ltok)
+        except Exception as e:  # noqa: BLE001  -- an existing output that does not match its input
+            if not dest.exists():
+                raise
+            lay.quarantine([dest.relative_to(lay.root).as_posix()], f"stripped/{p}/{k}: existing output refused ({e})")
+            r = strip_shard(src, dest, "disagreement-aware", p, ltok)       # rebuilt from its (verified) input
+        check_ids(pq.read_table(dest, columns=["doc_id"]).column(0).to_numpy(), want, f"stripped/{p}/shard_{k:05d}")
         t = pq.read_table(dest, columns=["rewritten_tokens", "origin", "stripped_tokens_ref"])
         tok = t.column("rewritten_tokens").to_numpy()
         ref = t.column("stripped_tokens_ref").to_numpy()
@@ -252,11 +294,13 @@ def _strip_one(args):
 
 
 def strip(cfg: Config, lay: Layout) -> dict:
-    lay.require("merged")
+    lay.require("merged", deep=True)
     K = n_text_shards(lay)
+    want = selection_slices(lay)
     agg = {p: {} for p in PASSES}
     with _pool(cfg.cpu_workers()) as ex:
-        for k, r in ex.map(_strip_one, [(str(cfg.paths.work), lay.ns, k, lay.is_mock) for k in range(K)], chunksize=4):
+        for k, r in ex.map(_strip_one, [(str(cfg.paths.work), lay.ns, k, lay.is_mock, want[k]) for k in range(K)],
+                                    chunksize=4):
             for p in PASSES:
                 for key, v in r[p].items():
                     if isinstance(v, dict):
@@ -277,10 +321,12 @@ def retain(cfg: Config, lay: Layout) -> dict:
     from kys3b.post.assemble import assemble_flat, sort_key_values
     from kys3b.post.collect import collect_pass
 
-    lay.require("stripped")
+    lay.require("stripped", deep=True)
     check(cfg.lam == 0.0, "λ must be 0")
     K = n_text_shards(lay)
     sel = selection(lay)
+    want = selection_slices(lay, sel)
+    want_offs = np.concatenate([[0], np.cumsum([w.size for w in want])]).astype(np.int64)
     # λ enters ONLY here, explicitly.  Vendored budgets.yaml (lambda_da: 0.5) is never read.
     key = sort_key_values("u", sel["ft"], sel["fw"], sel["mb"], lam=cfg.lam)
     check(key.dtype == np.float32, "key must be float32")
@@ -292,6 +338,9 @@ def retain(cfg: Config, lay: Layout) -> dict:
     passes = {}
     for p in PASSES:
         d = collect_pass(lay.root / "stripped" / p, K)
+        for k in range(K):
+            check_ids(d["doc_id"][d["offs"][k]: d["offs"][k + 1]], want[k], f"stripped/{p}/shard_{k:05d}")
+        check(bool(np.array_equal(d["offs"], want_offs)), f"{p}: per-shard row counts != selection")
         check(bool(np.array_equal(d["doc_id"], sel["doc_id"])), f"{p}: collected rows != λ0 selection order")
         d["key"] = key
         passes[p] = d
@@ -337,7 +386,7 @@ def retain(cfg: Config, lay: Layout) -> dict:
 
 # =========================================================================== 5. assemble
 def _assemble_one(args):
-    work, ns, k, mock, offs = args
+    work, ns, k, mock, offs, want = args
     cfg = Config(work_root_override=work, mock=mock) if mock else Config()
     lay = Layout(cfg, ns)
     from kys3b.io import atomic_write_table
@@ -348,7 +397,12 @@ def _assemble_one(args):
     for p in PASSES:
         mask = np.load(rd / f"keep_{p}.npy", mmap_mode="r")
         t = pq.read_table(lay.root / "stripped" / p / f"shard_{k:05d}.parquet")
+        # the mask is positional: it may be applied only to exactly the selection's rows, in order
+        check_ids(t.column("doc_id").to_numpy(), want, f"stripped/{p}/shard_{k:05d}")
+        check(offs[k + 1] - offs[k] == t.num_rows, f"stripped/{p}/shard_{k:05d}: row count != selection")
         sel = np.asarray(mask[offs[k]: offs[k] + t.num_rows])
+        st = t.column("status").to_numpy()
+        check(not bool((sel & (st != 2)).any()), f"stripped/{p}/shard_{k:05d}: a retained row is not status 2")
         dest = lay.d("final", cfg.release["final"]["strategy_dir_name"]) / f"{p}_{k:05d}.parquet"
         cnt = int(sel.sum())
         if cnt == 0:
@@ -367,14 +421,21 @@ def _assemble_one(args):
 
 
 def assemble(cfg: Config, lay: Layout) -> dict:
-    lay.require("retained")
-    lay.require("stripped")
+    lay.require("retained", deep=True)
+    lay.require("stripped", deep=True)
     K = n_text_shards(lay)
-    rows = [pq.ParquetFile(lay.root / "stripped" / "p1" / f"shard_{k:05d}.parquet").metadata.num_rows for k in range(K)]
-    offs = np.concatenate([[0], np.cumsum(rows)]).tolist()
+    sel = selection(lay)
+    want = selection_slices(lay, sel)
+    offs = np.concatenate([[0], np.cumsum([w.size for w in want])]).astype(np.int64).tolist()   # from the selection
+    for p in PASSES:
+        m = np.load(lay.root / "retention" / f"keep_{p}.npy", mmap_mode="r")
+        check(m.dtype == np.bool_ and m.size == sel["doc_id"].size, f"keep_{p}.npy does not cover the selection")
+        rid = np.load(lay.root / "retention" / f"retained_{p}_doc_ids.npy")
+        check(bool(np.array_equal(rid, sel["doc_id"][np.asarray(m)])), f"retained_{p}_doc_ids != selection[keep_{p}]")
     agg = {p: dict(rows=0, train_tokens=0) for p in PASSES}
     with _pool(cfg.cpu_workers()) as ex:
-        for k, r in ex.map(_assemble_one, [(str(cfg.paths.work), lay.ns, k, lay.is_mock, offs) for k in range(K)], chunksize=8):
+        for k, r in ex.map(_assemble_one, [(str(cfg.paths.work), lay.ns, k, lay.is_mock, offs, want[k]) for k in range(K)],
+                                    chunksize=8):
             for p in PASSES:
                 agg[p]["rows"] += r[p][0]
                 agg[p]["train_tokens"] += r[p][1]
@@ -428,7 +489,7 @@ def shuffle(cfg: Config, lay: Layout) -> dict:
     from kys3b.io import bucketed_shuffle
     from kys3b.post.mix import check_no_overlap
 
-    a_rec, b_rec = lay.require("assembled"), lay.require("base")
+    a_rec, b_rec = lay.require("assembled", deep=True), lay.require("base", deep=True)
     fin = lay.root / "final"
     base_paths = [lay.root / r for r in sorted(b_rec["artifacts"])]
     strat_paths = [lay.root / r for r in sorted(a_rec["artifacts"])]
@@ -563,8 +624,8 @@ def verify_tokenized(cfg: Config, lay: Layout, sample_docs: int = 2000) -> dict:
 # =========================================================================== 9. final validation
 def validate_final(cfg: Config, lay: Layout) -> dict:
     # deep: every artifact of every stage that feeds the published corpus is re-hashed against its record
-    deep = {x: lay.require(x, deep=True) for x in ("generation_validated", "retained", "assembled", "base",
-                                                    "shuffled", "tokenized")}
+    deep = {x: lay.require(x, deep=True) for x in ("generation_validated", "merged", "stripped", "retained",
+                                                    "assembled", "base", "shuffled", "tokenized")}
     a, b, s, t = (deep[x] for x in ("assembled", "base", "shuffled", "tokenized"))
     fin = lay.root / "final" / "shuffled"
     check(sorted(p.name for p in fin.glob("part_*.parquet")) == sorted(s["part_sha256"]),
@@ -590,7 +651,9 @@ def validate_final(cfg: Config, lay: Layout) -> dict:
     check(t["tokens"] == exp_tok - t["empty_text_documents_skipped"],
           "tokenized total != train tokens - empty documents")
     ret = deep["retained"]
-    out = dict(rows=rows, corpus_train_tokens=tok, by_source_prompt=sp, base=b, strategy=a,
+    cc = corpus_check(cfg, lay)          # independent of every record above: the actual rows vs the selection
+    check(cc["rows"] == rows and cc["train_tokens"] == tok, "corpus check and record totals disagree")
+    out = dict(rows=rows, corpus_train_tokens=tok, by_source_prompt=sp, base=b, strategy=a, corpus_check=cc,
                strategy_overshoot=int(a["total_train_tokens"] - cfg.target),
                strategy_shortfall=int(max(0, cfg.target - a["total_train_tokens"])),
                epoch_tokens=int(cfg.release["experiment"]["epoch_tokens"]),
@@ -601,3 +664,149 @@ def validate_final(cfg: Config, lay: Layout) -> dict:
     atomic_write_json(out, lay.d("reports") / "FINAL_VALIDATION.json")
     lay.mark_stage("validated", out, inventory([lay.root / "reports" / "FINAL_VALIDATION.json"], lay.root))
     return out
+
+
+# =========================================================================== 10. independent corpus check
+_MASK64 = (1 << 64) - 1
+
+
+def _rows_digest(label: str, ids, toks, texts) -> tuple[int, int, int]:
+    """Order-independent multiset digest of (label, doc_id, tokens, text) rows: (count, lane1, lane2)."""
+    import hashlib
+
+    a = b = 0
+    lb = label.encode() + b"\0"
+    for d, t, x in zip(ids, toks, texts):
+        h = hashlib.blake2b(lb + int(d).to_bytes(8, "little", signed=True) + int(t).to_bytes(8, "little", signed=True)
+                            + (x or "").encode("utf-8", "surrogatepass"), digest_size=16).digest()
+        a = (a + int.from_bytes(h[:8], "little")) & _MASK64
+        b = (b + int.from_bytes(h[8:], "little")) & _MASK64
+    return len(ids), a, b
+
+
+def _cc_expected_strategy(args):
+    work, ns, mock, k, p, want, mask = args
+    cfg = Config(work_root_override=work, mock=mock) if mock else Config()
+    lay = Layout(cfg, ns)
+    f = lay.root / "stripped" / p / f"shard_{k:05d}.parquet"
+    pf = pq.ParquetFile(f)
+    pos, n, a, b, toks, kept = 0, 0, 0, 0, 0, []
+    for batch in pf.iter_batches(batch_size=8192, columns=["doc_id", "rewritten", "rewritten_tokens", "status"]):
+        ids = batch.column(0).to_numpy()
+        check_ids(ids, want[pos: pos + ids.size], f"stripped/{p}/shard_{k:05d} rows {pos}..")
+        m = mask[pos: pos + ids.size]
+        pos += ids.size
+        idx = np.flatnonzero(m)
+        if not idx.size:
+            continue
+        st = batch.column(3).to_numpy()[idx]
+        check(bool((st == 2).all()), f"stripped/{p}/shard_{k:05d}: retained row with status != 2")
+        tk = batch.column(2).to_numpy()[idx].astype(np.int64)
+        tx = batch.column(1).take(pa.array(idx)).to_pylist()
+        c, x, y = _rows_digest(LABEL[p], ids[idx].tolist(), tk.tolist(), tx)
+        n, a, b, toks = n + c, (a + x) & _MASK64, (b + y) & _MASK64, toks + int(tk.sum()) + c
+        kept.append(ids[idx].astype(np.int64))
+    check(pos == want.size, f"stripped/{p}/shard_{k:05d}: {pos} rows != selection {want.size}")
+    return LABEL[p], (np.concatenate(kept) if kept else np.zeros(0, np.int64)), n, a, b, toks
+
+
+def _cc_parquet(args):
+    """Digest of one parquet file in FINAL_SCHEMA, split by source_prompt label."""
+    path, = args
+    out = {}
+    for batch in pq.ParquetFile(path).iter_batches(batch_size=8192,
+                                                   columns=["orig_doc_id", "text", "source_prompt", "tokens_llama2"]):
+        ids = batch.column(0).to_numpy()
+        tx = batch.column(1).to_pylist()
+        lab = batch.column(2).to_pylist()
+        tk = batch.column(3).to_numpy().astype(np.int64)
+        for L in set(lab):
+            idx = [i for i, x in enumerate(lab) if x == L]
+            c, x, y = _rows_digest(L, ids[idx].tolist(), tk[idx].tolist(), [tx[i] for i in idx])
+            o = out.setdefault(L, [[], 0, 0, 0, 0])
+            o[0].append(ids[idx].astype(np.int64))
+            o[1] += c
+            o[2] = (o[2] + x) & _MASK64
+            o[3] = (o[3] + y) & _MASK64
+            o[4] += int(tk[idx].sum()) + c
+    return {L: (np.concatenate(v[0]), v[1], v[2], v[3], v[4]) for L, v in out.items()}
+
+
+def corpus_check(cfg: Config, lay: Layout) -> dict:
+    """The published rows, compared with what they must be -- independently of every stage record:
+      * wikipedia / distill rows: exactly selection[keep_p1] / selection[keep_distill] (each doc at most once per
+        prompt; the same doc may appear under both prompts -- no cross-prompt dedup), with the stripped text and
+        token count of THAT doc's row, after an exact per-shard doc_id check of every stripped shard
+      * original rows: exactly the pinned shared base (every part sha256 == the input manifest), each doc once
+      * nothing else.  Compared as exact sorted doc_id arrays per label plus an order-independent digest of
+        (label, doc_id, tokens, text) per label, so substitutions, swaps, omissions, repeats, label changes and
+        same-size text or token edits are all caught.  Memory: doc_id arrays + one 8192-row batch per worker."""
+    sel = selection(lay)
+    want = selection_slices(lay, sel)
+    offs = np.concatenate([[0], np.cumsum([w.size for w in want])]).astype(np.int64)
+    masks = {}
+    for p in PASSES:
+        m = np.load(lay.root / "retention" / f"keep_{p}.npy")
+        check(m.dtype == np.bool_ and m.size == sel["doc_id"].size, f"keep_{p}.npy does not cover the selection")
+        masks[p] = m
+    man = json.loads((lay.inputs / "shared_base" / "shared_base_manifest.json").read_text())
+    bdir = lay.root / "final" / cfg.release["final"]["base_dir_name"]
+    brec = lay.require("base", deep=True)
+    for name, meta in man["parts"].items():
+        got = brec["artifacts"].get(f"final/{cfg.release['final']['base_dir_name']}/{name}")
+        check(got is not None and got[1] == meta["sha256"], f"base part {name} is not the pinned input part")
+    exp: dict = {}
+
+    def add(L, ids, n, a, b, toks):
+        e = exp.setdefault(L, [[], 0, 0, 0, 0])
+        e[0].append(ids)
+        e[1] += n
+        e[2] = (e[2] + a) & _MASK64
+        e[3] = (e[3] + b) & _MASK64
+        e[4] += toks
+
+    shuffled = sorted((lay.root / "final" / "shuffled").glob("part_*.parquet"))
+    check(shuffled, "no shuffled parts")
+    jobs = [(str(cfg.paths.work), lay.ns, lay.is_mock, k, p, want[k], masks[p][offs[k]: offs[k + 1]])
+            for k in range(len(want)) for p in PASSES]
+    act: dict = {}
+    with _pool(cfg.cpu_workers()) as ex:
+        for r in ex.map(_cc_expected_strategy, jobs, chunksize=8):
+            add(*r)
+        for d in ex.map(_cc_parquet, [(bdir / n,) for n in sorted(man["parts"])]):
+            check(set(d) <= {"original"}, f"base parts carry labels {sorted(d)}")
+            for L, v in d.items():
+                add(L, *v)
+        for d in ex.map(_cc_parquet, [(p,) for p in shuffled]):
+            for L, v in d.items():
+                o = act.setdefault(L, [[], 0, 0, 0, 0])
+                o[0].append(v[0])
+                o[1] += v[1]
+                o[2] = (o[2] + v[2]) & _MASK64
+                o[3] = (o[3] + v[3]) & _MASK64
+                o[4] += v[4]
+    check(set(act) <= {"wikipedia", "distill", "original"}, f"unexpected source_prompt labels {sorted(act)}")
+    res = {}
+    for L in ("wikipedia", "distill", "original"):
+        e, a = exp.get(L, [[], 0, 0, 0, 0]), act.get(L, [[], 0, 0, 0, 0])
+        ei = np.sort(np.concatenate(e[0])) if e[0] else np.zeros(0, np.int64)
+        ai = np.sort(np.concatenate(a[0])) if a[0] else np.zeros(0, np.int64)
+        check(np.unique(ei).size == ei.size, f"{L}: the expected rows contain a doc twice")
+        if not np.array_equal(ei, ai):
+            miss = np.setdiff1d(ei, ai)[:5].tolist()
+            extra = np.setdiff1d(ai, ei)[:5].tolist()
+            dup = int(ai.size - np.unique(ai).size)
+            raise StageError(f"final corpus, {L} rows: doc_ids differ from the expected set ({ai.size} rows, expected "
+                             f"{ei.size}; missing e.g. {miss}; unexpected e.g. {extra}; repeated {dup})")
+        check(a[1:4] == e[1:4], f"final corpus, {L} rows: content differs from the trusted rows (same doc_ids, but "
+                                f"text or token counts changed)")
+        res[L] = dict(rows=int(ai.size), train_tokens=int(a[4]), digest=f"{a[2]:016x}{a[3]:016x}")
+    base_ids = np.sort(np.concatenate(exp["original"][0])) if exp.get("original") else np.zeros(0, np.int64)
+    for L in ("wikipedia", "distill"):
+        check(not np.intersect1d(base_ids, np.concatenate(exp[L][0]) if exp.get(L) else np.zeros(0, np.int64)).size,
+              f"base and {L} rows overlap")
+    both = np.intersect1d(np.concatenate(exp["wikipedia"][0]), np.concatenate(exp["distill"][0])).size \
+        if exp.get("wikipedia") and exp.get("distill") else 0
+    return dict(by_label=res, rows=sum(v["rows"] for v in res.values()),
+                train_tokens=sum(v["train_tokens"] for v in res.values()), docs_under_both_prompts=int(both),
+                method="exact sorted doc_ids per label + blake2b multiset digest of (label, doc_id, tokens, text)")
