@@ -15,15 +15,28 @@ Behavioural checks (generated text is NOT expected to be byte-identical across G
     median ratio within [0.75, 1.33]
   * pass-1 outputs carrying the "Here is a paraphrased version:" preamble within 30 points of production
 The byte-identical fraction is reported for information only.
+
+Attempt binding (fail closed):
+  * starting an attempt FIRST moves any previous smoke_passed record to _stages/history/ and writes
+    _stages/smoke_attempt.json {attempt_id, status: running}; a crash leaves status running -> no pass
+  * a pass is recorded only for that attempt_id, with release/input identity, runtime versions, the device
+    class (name, compute capability), the effective engine and the attention backend vLLM selected
+  * smoke_gate() accepts only: latest attempt passed AND smoke_passed names that attempt AND its stage
+    binding/artifacts are intact AND the runtime is the same; production workers (local or Slurm) call it
+    again after loading the engine with their own device/engine/backend, which must match
+  * the number of GPUs is not part of the binding: changing `gpus` needs no new smoke test
 """
 from __future__ import annotations
 
 import json
-import re
+import os
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
+import time
+import uuid
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -39,34 +52,82 @@ def run_smoke(cfg: Config, backend: str = "vllm") -> dict:
     if backend != "vllm":
         raise RuntimeError("the smoke test is on-device only (vLLM on a GPU)")
     lay = Layout(cfg, "smoke")
+    with lay.controller():
+        attempt = begin_attempt(lay)
+        try:
+            out = _run_smoke(cfg, lay, backend, attempt)
+        except BaseException as e:
+            end_attempt(lay, attempt, "failed", f"{type(e).__name__}: {e}")
+            raise
+        end_attempt(lay, attempt, "passed" if out["passed"] else "failed",
+                    None if out["passed"] else [c for c in out["checks"] if not c["ok"]])
+        return out
+
+
+def _attempt_path(lay: Layout):
+    return lay.stage_dir / "smoke_attempt.json"
+
+
+def begin_attempt(lay: Layout) -> str:
+    from kys3b.io import atomic_write_json
+
+    from .liveness import my_identity
+
+    prev = lay.stage_dir / "smoke_passed.json"
+    if prev.exists():          # invalidate the old success BEFORE anything else can fail
+        os.replace(prev, lay.d("_stages", "history") / f"smoke_passed.{time.strftime('%Y%m%dT%H%M%S')}.json")
+    attempt = uuid.uuid4().hex
+    atomic_write_json(dict(attempt_id=attempt, status="running", started=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                           **my_identity()), _attempt_path(lay))
+    lay.log(f"smoke attempt {attempt} started (any previous pass is no longer valid)")
+    return attempt
+
+
+def end_attempt(lay: Layout, attempt: str, status: str, detail) -> None:
+    from kys3b.io import atomic_write_json
+
+    cur = json.loads(_attempt_path(lay).read_text())
+    if cur.get("attempt_id") != attempt:
+        raise RuntimeError("another smoke attempt replaced this one; refusing to record a result")
+    cur.update(status=status, ended=time.strftime("%Y-%m-%dT%H:%M:%S"), detail=detail)
+    atomic_write_json(cur, _attempt_path(lay))
+
+
+def _run_smoke(cfg: Config, lay: Layout, backend: str, attempt: str) -> dict:
     fx = pq.read_table(cfg.paths.inputs / "lambda0/smoke/fixtures.parquet").to_pylist()
     src = cfg.paths.inputs / "lambda0/smoke/source/shard_00000.parquet"
-    if lay.ns == "smoke":
-        dst = lay.source_shard(0)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if not dst.exists() or sha256_file(dst) != sha256_file(src):
-            shutil.copyfile(src, dst)
-        # a previous smoke attempt under another runtime would be refused by the task hash: start clean
-        shutil.rmtree(lay.gen_dir, ignore_errors=True)
-        workers = start_workers(cfg, lay, backend=backend, gpus=cfg.gpu_list()[:1])
-        wait_workers(lay, poll=15)
-        logs = [w["log"] for w in workers if w.get("log")]
-    else:
-        logs = []
+    dst = lay.source_shard(0)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.exists() or sha256_file(dst) != sha256_file(src):
+        shutil.copyfile(src, dst)
+    # outputs of an earlier attempt are never reused: kept aside, the attempt starts clean
+    if lay.gen_dir.exists():
+        os.replace(lay.gen_dir, lay.d("_attempts") / f"generation.{time.strftime('%Y%m%dT%H%M%S')}")
+    for d in ("stripped", "reports"):
+        if (lay.root / d).exists():
+            shutil.rmtree(lay.root / d)
+    workers = start_workers(cfg, lay, backend=backend, gpus=cfg.gpu_list()[:1],
+                            extra_env=dict(L0_SMOKE_ATTEMPT=attempt))
+    wait_workers(lay, poll=15)
     checks, info = [], {}
 
     def ck(name, ok, detail):
         checks.append(dict(check=name, ok=bool(ok), detail=detail))
 
-    engines = sorted(lay.workers_dir.glob("engine_*.json"))
-    if backend == "vllm":
-        ck("worker_started_engine", bool(engines), f"{len(engines)} engine record(s)")
-        if engines:
-            info["effective_engine"] = json.loads(engines[-1].read_text())
-        backend_names = set()
-        for lf in logs:
-            backend_names |= set(re.findall(r"Using (\w+) attention backend", open(lf, errors="replace").read()))
-        info["attention_backend"] = sorted(backend_names)
+    from .generate import check_effective
+
+    engines = [json.loads(e.read_text()) for e in sorted(lay.workers_dir.glob("engine_*.json"))]
+    engines = [e for e in engines if e.get("smoke_attempt") == attempt]
+    ck("worker_started_engine", len(engines) == 1, f"{len(engines)} engine record(s) for attempt {attempt[:8]}")
+    eng = engines[0] if engines else {}
+    eff = eng.get("effective_engine") or {}
+    info["effective_engine"] = eff
+    info["device"] = eng.get("device")
+    info["attention_backend"] = eff.get("attention_backend")
+    bad = check_effective(cfg, eff) if eff else ["no engine record"]
+    ck("effective_engine_matches_production", not bad, "; ".join(bad) or "all fixed + effective settings match")
+    ck("attention_backend_recorded", bool(eff.get("attention_backend")),
+       f"vLLM selected {eff.get('attention_backend')!r} on {eff.get('device')} sm_{''.join(map(str, eff.get('capability') or []))}")
     from kys3b.post.strip import strip_shard
     from kys3b.tokens import count_batch, load_llama2
 
@@ -110,32 +171,76 @@ def run_smoke(cfg: Config, backend: str = "vllm") -> dict:
             dest.unlink()
         r = strip_shard(o, dest, "disagreement-aware", p, ltok)
         ck(f"{p}_strip", r["rows"] == len(t), f"stripped {r['n_stripped']} preambles")
+    sides = [json.loads(lay.gen_sidecar(p, 0).read_text()) for p in ("p1", "distill") if lay.gen_sidecar(p, 0).exists()]
+    rts = {json.dumps(x.get("runtime"), sort_keys=True) for x in sides} | {json.dumps(eng.get("runtime"), sort_keys=True)}
+    ck("single_runtime", len(rts) == 1 and len(sides) == 2, f"{len(rts)} runtime(s) across engine record and sidecars")
     passed = all(c["ok"] for c in checks)
-    out = dict(passed=passed, backend=backend, namespace=lay.ns, checks=checks, info=info,
-               fixtures=len(fx), note="smoke outputs live only under the smoke namespace and are never merged")
-    if backend == "vllm":
-        side = json.loads(lay.gen_sidecar("p1", 0).read_text()) if lay.gen_sidecar("p1", 0).exists() else {}
-        out["runtime"] = side.get("runtime")
+    out = dict(passed=passed, backend=backend, namespace=lay.ns, checks=checks, info=info, attempt_id=attempt,
+               fixtures=len(fx), runtime=eng.get("runtime"), device_class=_device_class(eff),
+               engine_binding=_engine_binding(eff), host=socket.gethostname(),
+               note="smoke outputs live only under the smoke namespace and are never merged")
     from kys3b.io import atomic_write_json
+
+    from .runlayout import inventory
 
     atomic_write_json(out, lay.d("reports") / "SMOKE_REPORT.json")
     if passed:
-        lay.mark_stage("smoke_passed", out)
+        files = [lay.gen_out(p, 0) for p in ("p1", "distill")] + [lay.gen_sidecar(p, 0) for p in ("p1", "distill")]
+        lay.mark_stage("smoke_passed", out, inventory(files + [lay.root / "reports" / "SMOKE_REPORT.json"], lay.root))
     return out
 
 
-def smoke_gate(cfg: Config) -> dict:
-    """Production generation requires a passing REAL smoke run under the same release and runtime."""
+BINDING_KEYS = ("tensor_parallel_size", "max_model_len", "gpu_memory_utilization", "max_num_batched_tokens",
+                "enable_prefix_caching", "enable_chunked_prefill", "kv_cache_dtype", "quantization", "dtype",
+                "cudagraph_mode", "attention_backend")
+
+
+def _device_class(eff: dict) -> dict:
+    return dict(device=eff.get("device"), capability=eff.get("capability"))
+
+
+def _engine_binding(eff: dict) -> dict:
+    return {k: (str(eff.get(k)) if eff.get(k) is not None else None) for k in BINDING_KEYS}
+
+
+class SmokeGateError(RuntimeError):
+    pass
+
+
+def smoke_gate(cfg: Config, engine: dict | None = None, runtime: dict | None = None) -> dict:
+    """Production generation requires the LATEST smoke attempt to have passed, on-device, under the same
+    release, inputs, runtime -- and, when `engine` is given (inside a worker), the same device class,
+    effective engine and attention backend."""
     lay = Layout(cfg, "smoke")
-    rec = lay.stage_done("smoke_passed")
-    if not rec or rec.get("backend") != "vllm":
-        raise RuntimeError("no passing on-device smoke test: run `./run.sh smoke` (or `l0 smoke`) first")
-    if rec.get("release_sha256") != cfg.release_sha256:
-        raise RuntimeError("the smoke test passed under a different release.yaml; re-run it")
-    code = ("import json,torch,vllm,transformers;print(json.dumps(dict(vllm=vllm.__version__,torch=torch.__version__,"
-            "torch_cuda=torch.version.cuda,transformers=transformers.__version__)))")
-    now = json.loads(subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
-                                    cwd=str(REPO)).stdout.strip().splitlines()[-1])
-    if rec.get("runtime") != now:
-        raise RuntimeError(f"runtime changed since the smoke test: {rec.get('runtime')} -> {now}; re-run it")
+    fix = " Run `./run.sh smoke` on the GPU type that will do the production run."
+    ap = _attempt_path(lay)
+    if not ap.exists():
+        raise SmokeGateError("no passing on-device smoke test: no smoke attempt recorded." + fix)
+    att = json.loads(ap.read_text())
+    if att.get("status") != "passed":
+        raise SmokeGateError(f"no passing on-device smoke test: latest attempt {att.get('attempt_id', '?')[:8]} is "
+                             f"{att.get('status')!r} (failed or interrupted)." + fix)
+    probs = lay.stage_problems("smoke_passed")
+    if probs:
+        raise SmokeGateError(f"no passing on-device smoke test: record not trusted ({'; '.join(probs)[:300]})." + fix)
+    rec = lay.raw_record("smoke_passed")
+    if rec.get("backend") != "vllm" or rec.get("passed") is not True:
+        raise SmokeGateError("no passing on-device smoke test: the record is not an on-device (vLLM) pass." + fix)
+    if rec.get("attempt_id") != att.get("attempt_id"):
+        raise SmokeGateError("no passing on-device smoke test: the pass belongs to an older attempt." + fix)
+    if runtime is None:
+        code = ("import json,torch,vllm,transformers;print(json.dumps(dict(vllm=vllm.__version__,torch=torch.__version__,"
+                "torch_cuda=torch.version.cuda,transformers=transformers.__version__)))")
+        runtime = json.loads(subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                                            cwd=str(REPO)).stdout.strip().splitlines()[-1])
+    if rec.get("runtime") != runtime:
+        raise SmokeGateError(f"runtime changed since the smoke test: {rec.get('runtime')} -> {runtime}." + fix)
+    if engine is not None:
+        if _device_class(engine) != rec.get("device_class"):
+            raise SmokeGateError(f"this worker's GPU {_device_class(engine)} differs from the smoke-tested "
+                                 f"{rec.get('device_class')}." + fix)
+        if _engine_binding(engine) != rec.get("engine_binding"):
+            diff = {k: (rec.get("engine_binding", {}).get(k), v) for k, v in _engine_binding(engine).items()
+                    if rec.get("engine_binding", {}).get(k) != v}
+            raise SmokeGateError(f"effective engine/attention backend differ from the smoke test: {diff}." + fix)
     return rec

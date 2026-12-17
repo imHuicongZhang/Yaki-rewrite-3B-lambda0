@@ -139,9 +139,27 @@ def test_chat_template_overheads_and_original_text():
         assert s.endswith("<|im_end|>\n<|im_start|>assistant\n")
 
 
-def test_worker_never_reads_pass1_output_for_distill():
+def test_worker_never_reads_pass1_output_for_distill(tmp_path):
     g = (REPO / "l0yaki/generate.py").read_text()
-    assert 'src = lay.source_shard(shard)' in g and "distill must read ORIGINAL text" in g
+    assert 'src = lay.source_shard(shard)' in g and "both passes read the ORIGINAL source shard" in g
+    # behaviour, not wording: a source shard that resolves into generation/ (e.g. a symlink to p1 output) is refused
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from l0yaki.config import Config
+    from l0yaki.generate import process_unit
+    from l0yaki.runlayout import Layout
+
+    cfg = Config(work_root_override=str(tmp_path), mock=True)
+    lay = Layout(cfg, "mock")
+    out = lay.gen_dir / "p1" / "shard_00000.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"doc_id": [1], "text": ["rewritten"]}), out)
+    lay.source_dir.mkdir(parents=True, exist_ok=True)
+    lay.source_shard(0).symlink_to(out)
+    with pytest.raises(RuntimeError, match="not the original-text shard"):
+        process_unit(lay=lay, cfg=cfg, pass_name="distill", shard=0, backend="mock", llm=None, qtok=None,
+                     ltok=None, template="", claims=None, runtime={}, thash="")
     # both passes take the same source shard; there is no code path from generation/p1 into a prompt
     assert "gen_out(\"p1\"" not in g and "gen_out('p1'" not in g
 

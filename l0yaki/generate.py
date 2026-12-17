@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import time
 from pathlib import Path
@@ -40,6 +41,8 @@ from .runlayout import Layout
 
 PASSES = ("p1", "distill")
 TASK_OFFSET = {"p1": 0, "distill": 100_000}
+UNAVAILABLE = "<unavailable>"          # an engine field that could not be read back (never a valid value)
+ATTN_RE = re.compile(r"Using (\w+) attention backend")
 OUT_SCHEMA = pa.schema([
     ("doc_id", pa.int64()), ("rewritten", pa.large_string()), ("rewritten_tokens", pa.int32()),
     ("status", pa.int8()), ("finish_reason", pa.large_string()), ("input_tokens_qwen", pa.int32()),
@@ -90,16 +93,20 @@ def runtime_versions(backend: str) -> dict:
 
 def effective_engine(llm) -> dict:
     """The engine settings that actually took effect (defaults included), read back from vLLM."""
+    _missing = object()
+
     def g(obj, *path):
         for p in path:
-            obj = getattr(obj, p, None)
-            if obj is None:
-                return None
+            if obj is None or not hasattr(obj, p):
+                return UNAVAILABLE
+            obj = getattr(obj, p, _missing)
+            if obj is _missing:
+                return UNAVAILABLE
         return obj
 
     vc = g(llm, "llm_engine", "vllm_config")
     out = dict(
-        dtype=str(g(vc, "model_config", "dtype")),
+        dtype=str(g(vc, "model_config", "dtype")) if g(vc, "model_config", "dtype") is not UNAVAILABLE else UNAVAILABLE,
         quantization=g(vc, "model_config", "quantization"),
         max_model_len=g(vc, "model_config", "max_model_len"),
         max_num_batched_tokens=g(vc, "scheduler_config", "max_num_batched_tokens"),
@@ -110,67 +117,103 @@ def effective_engine(llm) -> dict:
         gpu_memory_utilization=g(vc, "cache_config", "gpu_memory_utilization"),
         tensor_parallel_size=g(vc, "parallel_config", "tensor_parallel_size"),
         cudagraph_mode=str(g(vc, "compilation_config", "cudagraph_mode")),
-        attention_backend=str(g(vc, "attention_config", "backend") or os.environ.get("VLLM_ATTENTION_BACKEND")),
+        attention_backend_requested=str(g(vc, "attention_config", "backend")),
+        env_attention_backend=os.environ.get("VLLM_ATTENTION_BACKEND"),
     )
-    try:
-        import torch
-
-        out["device"] = torch.cuda.get_device_name(0)
-        out["capability"] = list(torch.cuda.get_device_capability(0))
-    except Exception:  # noqa: BLE001
-        pass
+    out.update(device_identity())
     return out
 
 
+def device_identity() -> dict:
+    """The single CUDA device this worker sees (fails closed: exactly one must be visible)."""
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available in this worker: it must run on a GPU node with exactly one "
+                           f"visible GPU (CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r})")
+    n = torch.cuda.device_count()
+    if n != 1:
+        raise RuntimeError(f"this worker sees {n} CUDA devices (CUDA_VISIBLE_DEVICES="
+                           f"{os.environ.get('CUDA_VISIBLE_DEVICES')!r}); one worker = exactly one GPU, TP=1")
+    pr = torch.cuda.get_device_properties(0)
+    return dict(device=pr.name, capability=[pr.major, pr.minor], device_uuid=str(getattr(pr, "uuid", "")),
+                device_memory_gib=round(pr.total_memory / 2**30, 1),
+                cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"))
+
+
+def attention_backend_from_log(log_path: str | None, offset: int) -> str | None:
+    """The backend vLLM actually selected, parsed from THIS worker's log after `offset` (the EngineCore
+    subprocess inherits the worker's stdout/stderr, which the launcher points at L0_WORKER_LOG)."""
+    if not log_path or not Path(log_path).exists():
+        return None
+    with open(log_path, "rb") as f:
+        f.seek(offset)
+        found = ATTN_RE.findall(f.read().decode("utf-8", "replace"))
+    return found[-1] if found else None
+
+
 def check_effective(cfg, eff: dict) -> list[str]:
+    """Every fixed engine setting AND the production effective defaults, read back from the live engine.
+    A value that could not be read back is an error (fail closed), never treated as a default."""
+    eng = cfg.gen["engine"]
     want = cfg.release["production_effective_engine"]
     bad = []
+    exp = dict(tensor_parallel_size=int(eng["tensor_parallel_size"]), max_model_len=int(eng["max_model_len"]),
+               gpu_memory_utilization=float(eng["gpu_memory_utilization"]))
     for k in want["must_match_on_gb200"]:
-        if k == "dtype":
-            if "bfloat16" not in str(eff.get("dtype")):
-                bad.append(f"dtype {eff.get('dtype')}")
-            continue
-        w, h = want[k], eff.get(k)
-        if k == "kv_cache_dtype":
-            ok = str(h) in ("auto", "None")
-        elif k == "quantization":
-            ok = h in (None, "None", "none")
-        else:
-            ok = h == w
-        if not ok:
+        if k not in ("dtype", "kv_cache_dtype", "quantization"):
+            exp[k] = want[k]
+    for k, w in exp.items():
+        h = eff.get(k, UNAVAILABLE)
+        if h is UNAVAILABLE or h == UNAVAILABLE or h is None:
+            bad.append(f"{k}: could not be read back from the engine (production {w!r})")
+        elif (float(h) != float(w)) if isinstance(w, float) else (h != w):
             bad.append(f"{k}: production {w!r}, here {h!r}")
-    if eff.get("tensor_parallel_size") not in (None, 1):
-        bad.append(f"tensor_parallel_size {eff.get('tensor_parallel_size')}")
+    d = eff.get("dtype", UNAVAILABLE)
+    if d == UNAVAILABLE or "bfloat16" not in str(d):
+        bad.append(f"dtype: production bfloat16, here {d!r}")
+    kv = eff.get("kv_cache_dtype", UNAVAILABLE)
+    if kv == UNAVAILABLE or str(kv) != "auto":
+        bad.append(f"kv_cache_dtype: production 'auto', here {kv!r}")
+    q = eff.get("quantization", UNAVAILABLE)
+    if q == UNAVAILABLE or q not in (None, "None", "none"):
+        bad.append(f"quantization: production None (bf16 weights), here {q!r}")
     return bad
 
 
-class LocalAwareClaims:
-    """Vendored ClaimDir plus a same-host dead-pid check (no Slurm needed on a single machine)."""
+def LocalAwareClaims(directory, stale_seconds):   # noqa: N802 -- kept name; see liveness.make_claims
+    from .liveness import make_claims
 
-    def __new__(cls, directory, stale_seconds):
-        from kys3b.claims import ClaimDir
-
-        class _C(ClaimDir):
-            def _meta_is_stale(self, meta, path=None):  # noqa: D401
-                if meta and meta.get("host") == socket.gethostname() and meta.get("pid"):
-                    try:
-                        os.kill(int(meta["pid"]), 0)
-                    except ProcessLookupError:
-                        return True
-                    except PermissionError:
-                        pass
-                return super()._meta_is_stale(meta, path)
-
-        return _C(directory, stale_seconds=stale_seconds)
+    return make_claims(directory, stale_seconds)
 
 
-def unit_done(lay: Layout, pass_name: str, shard: int, expect_hash: str) -> bool:
+def quarantine_unit(lay: Layout, pass_name: str, shard: int, why: str) -> Path:
+    """Move a unit's output+sidecar aside (never deleted) so that unit alone is regenerated."""
+    q = lay.gen_dir / "_quarantine" / f"{time.strftime('%Y%m%dT%H%M%S')}_{os.getpid()}"
+    q.mkdir(parents=True, exist_ok=True)
+    for f in (lay.gen_out(pass_name, shard), lay.gen_sidecar(pass_name, shard)):
+        if f.exists():
+            os.replace(f, q / f"{pass_name}_{f.name}")
+    (q / f"{pass_name}_shard_{shard:05d}.why.txt").write_text(why + "\n")
+    lay.log(f"quarantined {pass_name}/shard_{shard:05d} ({why}) -> {q}; it will be regenerated")
+    return q
+
+
+def unit_done(lay: Layout, pass_name: str, shard: int, expect_hash: str, repair: bool = False) -> bool:
     out, side = lay.gen_out(pass_name, shard), lay.gen_sidecar(pass_name, shard)
     if not (out.exists() and side.exists()):
         return False
-    meta = json.loads(side.read_text())
+    try:
+        meta = json.loads(side.read_text())
+    except ValueError:
+        if repair:
+            quarantine_unit(lay, pass_name, shard, "unreadable sidecar")
+        return False
     if meta.get("sha256") != sha256_file(out):
-        return False  # torn/partial: redo
+        # same-size corruption or a torn write: never trusted; quarantined (not deleted) by the claim owner
+        if repair:
+            quarantine_unit(lay, pass_name, shard, "output sha256 != sidecar")
+        return False
     if meta.get("task_hash") != expect_hash:
         raise RuntimeError(
             f"{out}: produced under a different task configuration ({meta.get('task_hash')[:12]} != "
@@ -196,7 +239,10 @@ def process_unit(*, lay, cfg, pass_name, shard, backend, llm, qtok, ltok, templa
     from kys3b.tokens import count_batch
 
     src = lay.source_shard(shard)
-    assert "generation" not in str(src) and "p1" not in src.name, "distill must read ORIGINAL text"
+    # both passes read the ORIGINAL source shard: it must be the layout's source file, outside generation/
+    rsrc, rdir, rgen = src.resolve(), lay.source_dir.resolve(), lay.gen_dir.resolve()
+    if rsrc.parent != rdir or rsrc.name != f"shard_{shard:05d}.parquet" or rgen in rsrc.parents:
+        raise RuntimeError(f"{pass_name}/{shard}: source {rsrc} is not the original-text shard under {rdir}")
     t = pq.read_table(src, columns=["doc_id", "text"], use_threads=False)
     doc_ids = t.column("doc_id").to_numpy()
     texts = t.column("text").to_pylist()
@@ -264,6 +310,12 @@ def run_worker(cfg: Config, lay: Layout, backend: str, passes=PASSES, max_units=
         raise RuntimeError("the mock backend may only write into a mock run root")
     if backend == "vllm" and lay.is_mock:
         raise RuntimeError("refusing real generation into a mock run root")
+    if os.environ.get("L0_TEST_PAUSE_AFTER_CLAIM") and backend != "mock":
+        raise RuntimeError("L0_TEST_PAUSE_AFTER_CLAIM is a mock-only test hook")
+    if backend == "vllm" and lay.ns == "run":
+        from .smoke import smoke_gate
+
+        smoke_gate(cfg)          # cheap pre-check before loading the model; the device check follows below
     check_md5()
     qtok = AutoTokenizer.from_pretrained(str(cfg.paths.qwen), use_fast=True)
 
@@ -282,6 +334,10 @@ def run_worker(cfg: Config, lay: Layout, backend: str, passes=PASSES, max_units=
         p, s = task_of(tid)
         return unit_done(lay, p, s, hashes[(p, s)])
 
+    def done_repair(tid):       # called only while holding the claim (iter_available re-checks after claiming)
+        p, s = task_of(tid)
+        return unit_done(lay, p, s, hashes[(p, s)], repair=claims.owns(tid))
+
     todo = [t for t in universe if not done(t)]
     lay.log(f"worker {socket.gethostname()}:{os.getpid()} backend={backend} gates={gates} "
             f"units={len(universe)} outstanding={len(todo)} runtime={runtime}")
@@ -292,23 +348,39 @@ def run_worker(cfg: Config, lay: Layout, backend: str, passes=PASSES, max_units=
         from vllm import LLM
 
         eng = dict(cfg.gen["engine"])
-        assert eng["tensor_parallel_size"] == 1 and eng["dtype"] == "bfloat16"
+        if eng.get("tensor_parallel_size") != 1 or eng.get("dtype") != "bfloat16" or "quantization" in eng:
+            raise RuntimeError(f"release engine settings are not the production ones: {eng}")
+        dev = device_identity()                   # before the model load: exactly one visible GPU
+        logp = os.environ.get("L0_WORKER_LOG")
+        off = Path(logp).stat().st_size if logp and Path(logp).exists() else 0
         llm = LLM(model=str(cfg.paths.qwen), **eng)   # exactly the production five kwargs
         eff = effective_engine(llm)
+        eff["attention_backend"] = attention_backend_from_log(logp, off)
         lay.workers_dir.mkdir(parents=True, exist_ok=True)
         from kys3b.io import atomic_write_json
 
-        atomic_write_json(dict(effective_engine=eff, runtime=runtime, host=socket.gethostname(), pid=os.getpid(),
-                               cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES")),
-                          lay.workers_dir / f"engine_{socket.gethostname()}_{os.getpid()}.json")
+        rec = dict(effective_engine=eff, runtime=runtime, host=socket.gethostname(), pid=os.getpid(),
+                   device=dev, smoke_attempt=os.environ.get("L0_SMOKE_ATTEMPT"), log=logp,
+                   slurm_job=os.environ.get("SLURM_JOB_ID"), slurm_array_task=os.environ.get("SLURM_ARRAY_TASK_ID"))
+        atomic_write_json(rec, lay.workers_dir / f"engine_{socket.gethostname()}_{os.getpid()}.json")
         lay.log(f"effective engine: {eff}")
         bad = check_effective(cfg, eff)
+        if not eff["attention_backend"]:
+            bad.append(f"the selected attention backend could not be determined from {logp!r}")
         if bad:
-            raise RuntimeError(f"effective vLLM engine differs from production: {bad}")
+            raise RuntimeError(f"effective vLLM engine differs from production or is unverifiable: {bad}")
+        if lay.ns == "run":
+            from .smoke import smoke_gate
+
+            smoke_gate(cfg, engine=eff, runtime=runtime)   # same device class, backend, engine as the smoke test
     claims = LocalAwareClaims(lay.claims_dir, cfg.gen["claim_stale_seconds"])
     n_done = 0
-    for tid in claims.iter_available(universe, done, max_shards=max_units):
+    for tid in claims.iter_available(universe, done_repair, max_shards=max_units):
         p, s = task_of(tid)
+        hook = os.environ.get("L0_TEST_PAUSE_AFTER_CLAIM")
+        if hook:                  # mock-only test synchronisation point: claim held, nothing written yet
+            Path(hook).write_text(f"{p} {s} {os.getpid()}\n")
+            time.sleep(3600)
         t0 = time.time()
         try:
             with Heartbeat(claims, tid, cfg.gen["heartbeat_seconds"]):

@@ -78,6 +78,60 @@ def placeholder_problems(path: Path = OPERATOR_YAML) -> list[str]:
     return probs
 
 
+def operator_scalar(key: str, path: Path = OPERATOR_YAML) -> str:
+    """STDLIB ONLY (no PyYAML before the env exists): the value of a TOP-LEVEL scalar key of operator.yaml.
+
+    Used by setup.sh / run.sh / scripts/run_tests.sh instead of ad-hoc regexes.  Accepts plain, single- or
+    double-quoted values, strips comments, and raises on a missing/duplicated key or a nested value."""
+    vals = []
+    for line in Path(path).read_text().splitlines():
+        if not line or line[0] in " \t#":
+            continue
+        body = _strip_comment(line).rstrip()
+        m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)", body)
+        if m and m.group(1) == key:
+            v = m.group(2).strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            vals.append(v)
+    if len(vals) != 1:
+        raise ConfigError(f"{path}: expected exactly one top-level '{key}:' value, found {len(vals)}")
+    if not vals[0]:
+        raise ConfigError(f"{path}: '{key}' is empty")
+    return vals[0]
+
+
+def resolve_gpus(requested: list[str], visible_env: str | None, n_physical: int | None) -> list[str]:
+    """Map requested ordinals onto the launcher's own allocation.
+
+    `requested` are ordinals into the devices this shell can see.  If CUDA_VISIBLE_DEVICES is set (by the
+    operator or by a scheduler such as Slurm), ordinal i means its i-th entry (an index, a GPU-/MIG- UUID):
+    the child gets THAT entry, never the bare ordinal, so it stays inside the allocation.  If it is unset,
+    ordinal i means physical device i and must be < n_physical (from nvidia-smi)."""
+    if not requested:
+        raise ConfigError("no GPUs requested")
+    if len(set(requested)) != len(requested):
+        raise ConfigError(f"duplicate GPU ordinals {requested}")
+    if visible_env is not None:
+        vis = [x.strip() for x in visible_env.split(",")]
+        if visible_env.strip() in ("", "-1", "none", "NoDevFiles") or any(not x for x in vis):
+            raise ConfigError(f"CUDA_VISIBLE_DEVICES={visible_env!r} leaves no usable GPU in this allocation")
+        if len(set(vis)) != len(vis):
+            raise ConfigError(f"CUDA_VISIBLE_DEVICES={visible_env!r} lists a device twice")
+        bad = [r for r in requested if int(r) >= len(vis)]
+        if bad:
+            raise ConfigError(f"gpus {bad} are outside this allocation: CUDA_VISIBLE_DEVICES={visible_env!r} "
+                              f"has {len(vis)} device(s); use ordinals 0..{len(vis) - 1}")
+        return [vis[int(r)] for r in requested]
+    if not n_physical:
+        raise ConfigError("no GPU is visible here (nvidia-smi found none); start ./run.sh on a GPU node or use "
+                          "launcher: slurm")
+    bad = [r for r in requested if int(r) >= n_physical]
+    if bad:
+        raise ConfigError(f"gpus {bad} do not exist: {n_physical} GPU(s) visible (ordinals 0..{n_physical - 1})")
+    return list(requested)
+
+
 def _yaml():
     import yaml  # noqa: PLC0415
 
@@ -156,11 +210,37 @@ class Config:
                 import json
 
                 self.operator.update(json.loads(mc.read_text()))
+        if not self.mock:
+            self._check_operator_types()
         wr = Path(str(self.operator["work_root"])).expanduser()
         if not wr.is_absolute():
             raise ConfigError(f"work_root must be absolute: {wr}")
         self.paths = Paths(wr)
         self._check_release()
+
+    def _check_operator_types(self):
+        o = self.operator
+        if not isinstance(o, dict):
+            raise ConfigError("operator.yaml must be a mapping")
+        need = ("work_root", "gpus", "output_repo", "output_private")
+        missing = [k for k in need if k not in o]
+        if missing:
+            raise ConfigError(f"operator.yaml is missing {missing}")
+        if not isinstance(o["work_root"], str):
+            raise ConfigError("work_root must be a string path")
+        if not isinstance(o["gpus"], (str, int)) or isinstance(o["gpus"], bool):
+            raise ConfigError('gpus must be a quoted comma-separated list, e.g. "0,1,2,3"')
+        if not isinstance(o["output_repo"], str):
+            raise ConfigError("output_repo must be a string <namespace>/<name>")
+        if not isinstance(o["output_private"], bool):
+            raise ConfigError(f"output_private must be YAML true or false (unquoted), got {o['output_private']!r}")
+        if o.get("launcher", "local") not in ("local", "slurm"):
+            raise ConfigError(f"launcher must be local or slurm, got {o.get('launcher')!r}")
+        cw = o.get("cpu_workers", "auto")
+        if not (cw in (None, "auto") or (isinstance(cw, int) and not isinstance(cw, bool) and cw >= 1)):
+            raise ConfigError(f"cpu_workers must be auto or a positive integer, got {cw!r}")
+        self.output_repo()   # format + not the input repo
+        self.gpu_list()
 
     # ------------------------------------------------------------------ release invariants
     def _check_release(self):
@@ -188,6 +268,11 @@ class Config:
                 raise ConfigError(f"prompt {f} md5 differs from release.yaml")
             if int(vy["prompt_overheads"][key]) != int(spec["templated_overhead"]):
                 raise ConfigError(f"templated overhead for {p} differs from vendored vllm.yaml")
+        inp = r["inputs"]
+        for k, pat in (("revision", r"[0-9a-f]{40}"), ("data_revision", r"[0-9a-f]{40}"),
+                       ("sha256sums_sha256", r"[0-9a-f]{64}")):
+            if not self.mock and not re.fullmatch(pat, str(inp.get(k, ""))):
+                raise ConfigError(f"release.yaml inputs.{k} is not pinned")
         if self.release["runtime"]["forbid_quantization"] is not True:
             raise ConfigError("quantization must stay forbidden")
 
@@ -220,13 +305,14 @@ class Config:
         return rev
 
     def gpu_list(self) -> list[str]:
+        """Requested device ORDINALS, relative to the GPUs visible to the launching shell."""
         g = str(self.operator.get("gpus", "")).strip()
-        ids = [x.strip() for x in g.split(",") if x.strip()]
-        if not ids or not all(re.fullmatch(r"\d+", x) for x in ids):
-            raise ConfigError(f"gpus must be a comma-separated list of device indices, got {g!r}")
-        if len(set(ids)) != len(ids):
+        ids = [x.strip() for x in g.split(",")]
+        if not g or not all(re.fullmatch(r"\d+", x) for x in ids):
+            raise ConfigError(f"gpus must be a comma-separated list of device ordinals like \"0,1\", got {g!r}")
+        if len(set(int(x) for x in ids)) != len(ids):
             raise ConfigError(f"gpus lists a device twice: {g!r}")
-        return ids
+        return [str(int(x)) for x in ids]
 
     def cpu_workers(self) -> int:
         v = self.operator.get("cpu_workers", "auto")

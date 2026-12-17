@@ -32,10 +32,13 @@ def cmd_check(a) -> int:
     for p in probs:
         print(f"FAIL  operator          {p}")
     wr = gpus = None
+    launcher = "local"
     if not probs:
         cfg = Config()
         wr, gpus = str(cfg.paths.work), ",".join(cfg.gpu_list())
-    rc = envcheck.main((["--work-root", wr] if wr else []) + (["--gpus", gpus] if gpus else []))
+        launcher = cfg.operator.get("launcher", "local")
+    rc = envcheck.main((["--work-root", wr] if wr else []) + (["--gpus", gpus] if gpus else [])
+                       + ["--launcher", launcher])
     return 1 if probs else rc
 
 
@@ -45,9 +48,25 @@ def cmd_fetch(a) -> int:
 
     cfg = _cfg(a)
     res = fetch_all(cfg, verify_only=a.verify_only)
-    Layout(cfg, "run").mark_stage("inputs_verified", res)
+    _mark_inputs(Layout(cfg, "run"), res)
     print(json.dumps(res, indent=1))
     return 0
+
+
+def _mark_inputs(lay, res: dict) -> None:
+    """(Re)write inputs_verified only when its content changes, so downstream records stay bound to it."""
+    from .runlayout import record_digest
+
+    new = {k: v for k, v in res.items()}
+    old = lay.raw_record("inputs_verified")
+    if old and not lay.stage_problems("inputs_verified"):
+        probe = dict(old)
+        for k in list(probe):
+            if k not in new:
+                probe.pop(k)
+        if record_digest(probe) == record_digest(new):
+            return
+    lay.mark_stage("inputs_verified", new)
 
 
 def cmd_smoke(a) -> int:
@@ -74,43 +93,56 @@ def cmd_run(a) -> int:
     cfg = _cfg(a)
     ns = "mock" if a.mock else "run"
     lay = Layout(cfg, ns)
+
+    def need(name):
+        """True if `name` must be (re)computed; an untrusted record is moved aside first."""
+        probs = lay.stage_problems(name)
+        if not probs:
+            return False
+        if probs != ["missing"]:
+            lay.invalidate(name, probs)
+        return True
+
     try:
-        if not a.mock:
-            from .fetch import fetch_all
+        with lay.controller():
+            if not a.mock:
+                from .fetch import fetch_all
 
-            first = not lay.stage_done("inputs_verified")
-            res = fetch_all(cfg, verify_only=not first)   # later runs: cheap size+mtime re-verification
-            if first:
-                lay.mark_stage("inputs_verified", res)
-            from .smoke import smoke_gate
+                first = need("inputs_verified")
+                res = fetch_all(cfg, verify_only=not first)   # every run: manifest digest, READY, extras, hashes
+                _mark_inputs(lay, res)
+                state.write(cfg)
+            elif need("inputs_verified"):
+                lay.mark_stage("inputs_verified", dict(mock=True))
+            if need("generation_validated"):
+                if not a.mock:
+                    from .smoke import smoke_gate
 
-            smoke_gate(cfg)
-        state.write(cfg) if not a.mock else None
-        if not lay.stage_done("generation_validated"):
-            if a.mock and a.inline_workers:
-                for _ in range(a.inline_workers):
-                    run_worker(cfg, lay, "mock", max_units=a.max_units)
-            else:
-                start_workers(cfg, lay, backend="mock" if a.mock else "vllm")
-                wait_workers(lay, poll=10 if a.mock else 120)
-            post.validate_generation(cfg, lay)
-        steps = [("merged", post.merge), ("stripped", post.strip), ("retained", post.retain),
-                 ("assembled", post.assemble), ("base", post.base), ("shuffled", post.shuffle),
-                 ("tokenized", post.tokenize), ("validated", post.validate_final)]
-        for name, fn in steps:
-            if a.until and STOP_ORDER.index(name) > STOP_ORDER.index(a.until):
-                break
-            if not lay.stage_done(name):
-                lay.log(f"== stage {name}")
-                fn(cfg, lay)
+                    smoke_gate(cfg)        # before any GPU work; each worker re-checks with its own device
+                if a.mock and a.inline_workers:
+                    for _ in range(a.inline_workers):
+                        run_worker(cfg, lay, "mock", max_units=a.max_units)
+                else:
+                    start_workers(cfg, lay, backend="mock" if a.mock else "vllm")
+                    wait_workers(lay, poll=10 if a.mock else 120)
+                post.validate_generation(cfg, lay)
+            steps = [("merged", post.merge), ("stripped", post.strip), ("retained", post.retain),
+                     ("assembled", post.assemble), ("base", post.base), ("shuffled", post.shuffle),
+                     ("tokenized", post.tokenize), ("validated", post.validate_final)]
+            for name, fn in steps:
+                if a.until and STOP_ORDER.index(name) > STOP_ORDER.index(a.until):
+                    break
+                if need(name):
+                    lay.log(f"== stage {name}")
+                    fn(cfg, lay)
+                if not a.mock:
+                    state.write(cfg)
+            if not a.mock and not a.no_upload and not a.until:
+                from .upload import upload
+
+                upload(cfg, lay)          # idempotent: verifies the remote and resumes at the right step
             if not a.mock:
                 state.write(cfg)
-        if not a.mock and not a.no_upload and lay.stage_done("validated") and not lay.stage_done("uploaded"):
-            from .upload import upload
-
-            upload(cfg, lay)
-        if not a.mock:
-            state.write(cfg)
         return 0
     except Exception as e:
         if not a.mock:

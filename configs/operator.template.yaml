@@ -18,13 +18,19 @@
 #   <WORK_ROOT>/logs, STATUS.md, state.json, HANDOFF.md, RUNBOOK.md
 work_root: <WORK_ROOT>
 
-# GPUs this run may use, as CUDA device indices visible to the launching shell,
-# e.g. "0,1,2,3".  One independent single-GPU vLLM worker per listed device
-# (tensor_parallel_size stays 1).  Changing it between restarts is safe: work is claimed per shard.
+# GPUs this run may use, as ORDINALS into the GPUs the launching shell may use, e.g. "0,1,2,3".
+#  launcher local: if CUDA_VISIBLE_DEVICES is set (by you or your scheduler), ordinal i = its i-th entry
+#    (e.g. CUDA_VISIBLE_DEVICES=4,6 and gpus "0,1" -> workers on devices 4 and 6); otherwise physical device i.
+#  launcher slurm: only the COUNT matters (one single-GPU array task per entry; Slurm picks the devices).
+# One independent single-GPU vLLM worker per entry (tensor_parallel_size stays 1).  Changing it between
+# restarts is safe: work is claimed per shard, and no new smoke test is needed for a different GPU count.
 gpus: "<GPU_IDS>"
 
 # Hugging Face dataset repository that receives the FINAL λ=0 corpus and its audit manifests.
 # Must be YOUR namespace.  The input repo (wytro/3B-rewrite) is read-only and is refused here.
+# The namespace must be the account you are logged in as (`hf auth whoami`) or one of its organisations,
+# and the repo must be new or contain only files of this export.  Visibility is never changed automatically:
+# an existing repo must already have the visibility below.  Write true or false WITHOUT quotes.
 output_repo: <YAKI_HF_NAMESPACE>/<OUTPUT_DATASET_NAME>
 output_private: <true_or_false>
 

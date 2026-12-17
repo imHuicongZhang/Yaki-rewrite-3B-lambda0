@@ -36,9 +36,9 @@ export HF_TOKEN=...     # or a normal `hf auth login`; never put a token in any 
 | key | meaning |
 |---|---|
 | `work_root: <WORK_ROOT>` | One directory with ≥400 GB free. Everything (environment, inputs, model, caches, outputs, logs) goes under it. |
-| `gpus: "<GPU_IDS>"` | e.g. `"0,1,2,3"`. One single-GPU worker per id (tensor parallel is always 1). |
-| `output_repo: <YAKI_HF_NAMESPACE>/<OUTPUT_DATASET_NAME>` | Your HF dataset repo for the final corpus. It must not be the input repo. |
-| `output_private: <true_or_false>` | Visibility, used if the output repo has to be created. |
+| `gpus: "<GPU_IDS>"` | e.g. `"0,1,2,3"`. Ordinals **within your allocation**: if `CUDA_VISIBLE_DEVICES` is set (by Slurm or by you, indices or UUIDs), `0` means its first entry. One single-GPU worker per id (tensor parallel is always 1). |
+| `output_repo: <YAKI_HF_NAMESPACE>/<OUTPUT_DATASET_NAME>` | Your HF dataset repo for the final corpus: in your own namespace or one of your orgs, never the input repo. An existing repo must hold nothing but this export. |
+| `output_private: <true_or_false>` | Required, an unquoted YAML boolean. Used when the repo is created; an existing repo must already have this visibility (the tool never changes it). |
 | `launcher`, `slurm.*`, `cpu_workers`, `wandb` | Optional. Local processes by default, or a Slurm array. |
 
 Everything scientific (model, prompts, decoding, λ, budgets, seed, tokenizer) is fixed in `configs/release.yaml` and checked at start-up.
@@ -47,7 +47,7 @@ Everything scientific (model, prompts, decoding, λ, budgets, seed, tokenizer) i
 
 ```
 configs/      release.yaml (fixed, pinned) · operator.template.yaml (yours to fill)
-l0yaki/       cli · config · envcheck · fetch · generate · launch · smoke · post · upload · state
+l0yaki/       cli · config · envcheck · fetch · generate · launch · liveness · smoke · post · runlayout · inputs_schema · upload · state
 vendor/       kys3b_c593e44  (production rewriting/post-processing code, verbatim)
               nanotron_f9dee35d (3B tokenization tools, verbatim, Apache-2.0)   + PROVENANCE.json
 requirements/ runtime.lock.txt (production freeze + datatrove) · per-arch hash locks · test.txt

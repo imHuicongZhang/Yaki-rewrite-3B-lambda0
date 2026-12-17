@@ -14,8 +14,11 @@ records.  Everything after that is the vendored production code (kys3b @ c593e44
   shuffle   kys3b.post.mix.check_no_overlap + kys3b.io.bucketed_shuffle(seed 42, 16 buckets, 500k rows)
   tokenize  vendor/nanotron_f9dee35d/tools/preprocess_data_parquet.py (datatrove, llama-2, '</s>' EOS)
 
-Every stage writes its outputs atomically and a stage record under <ns>/_stages/; a rerun verifies
-finished per-shard outputs and redoes only what is missing or invalid.
+Every stage writes its outputs atomically and a CHECKED stage record under <ns>/_stages/ (bound to release,
+inputs, upstream record digests, post-processing runtime, and the sha256 of every artifact it wrote; see
+runlayout.py).  Downstream stages consume exactly the artifacts listed in their upstream records (never a
+directory glob), per-shard caches are bound to the upstream record they were built from, and a rerun redoes
+only what is missing or invalid.
 """
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -33,7 +37,7 @@ import pyarrow.parquet as pq
 
 from .config import NANOTRON_TOOLS, Config, sha256_file
 from .generate import OUT_SCHEMA, PASSES, runtime_versions, task_hash
-from .runlayout import Layout
+from .runlayout import Layout, inventory, record_digest
 
 MERGED_EXTRA = [("origin", pa.large_string()), ("stripped_tokens_ref", pa.int32())]
 MERGED_SCHEMA = pa.schema(list(OUT_SCHEMA) + [pa.field(n, t) for n, t in MERGED_EXTRA])
@@ -69,7 +73,10 @@ def n_text_shards(lay):
 # =========================================================================== 1. generation complete
 def validate_generation(cfg: Config, lay: Layout) -> dict:
     shards = lay.source_shards()
-    check(shards == list(range(len(shards))), f"to_rewrite shards not contiguous: {shards[:5]}...")
+    check(shards and shards == list(range(len(shards))), f"to_rewrite shards missing or not contiguous: {shards[:5]}...")
+    if not lay.is_mock:
+        exp = int(lay.cfg.release["expected"]["to_rewrite_shards"])
+        check(len(shards) == exp, f"{len(shards)} to_rewrite shards, release expects {exp}")
     out = {}
     runtimes, backends = set(), set()
     for p in PASSES:
@@ -105,8 +112,13 @@ def validate_generation(cfg: Config, lay: Layout) -> dict:
     n_src = sum(pq.ParquetFile(lay.source_shard(s)).metadata.num_rows for s in shards)
     for p in PASSES:
         check(out[p]["rows"] == n_src, f"{p}: {out[p]['rows']} rows != {n_src} source docs")
-    payload = dict(passes=out, source_docs=int(n_src), backend=backend, runtime=json.loads(runtimes.pop()))
-    lay.mark_stage("generation_validated", payload)
+    units = {f"{p}/{s:05d}": json.loads(lay.gen_sidecar(p, s).read_text())["task_hash"] for p in PASSES for s in shards}
+    arts = inventory([lay.gen_out(p, s) for p in PASSES for s in shards]
+                     + [lay.gen_sidecar(p, s) for p in PASSES for s in shards], lay.root)
+    check(len(arts) == 4 * len(shards) and len(shards) > 0, "generation artifact inventory incomplete")
+    payload = dict(passes=out, source_docs=int(n_src), backend=backend, runtime=json.loads(runtimes.pop()),
+                   work_units=len(units), unit_task_hashes=units)
+    lay.mark_stage("generation_validated", payload, arts)
     return payload
 
 
@@ -121,7 +133,7 @@ def _gen_index(lay):
 
 
 def _merge_one(args):
-    work, ns, k, mock = args
+    work, ns, k, mock, up = args
     cfg = Config(work_root_override=work, mock=mock) if mock else Config()
     lay = Layout(cfg, ns)
     from kys3b.io import atomic_write_json, atomic_write_table
@@ -132,9 +144,14 @@ def _merge_one(args):
     for p in PASSES:
         dest = lay.d("merged", p) / f"shard_{k:05d}.parquet"
         side = dest.with_suffix(".json")
-        if dest.exists() and side.exists() and json.loads(side.read_text())["sha256"] == sha256_file(dest):
-            res[p] = json.loads(side.read_text())
-            continue
+        if dest.exists() and side.exists():
+            old = json.loads(side.read_text())
+            if old.get("upstream") == up and old.get("sha256") == sha256_file(dest):
+                res[p] = old
+                continue      # built from the SAME generation record: reuse
+        for f in (dest, side):  # stale or torn: rebuilt below (derived data, recomputable)
+            if f.exists():
+                f.unlink()
         task = np.array(inv.column(f"{p}_task").to_pylist())
         reu = pq.read_table(lay.inputs / f"lambda0/reusable/{p}/part_{k:05d}.parquet")
         rid = reu.column("doc_id").to_numpy()
@@ -180,7 +197,7 @@ def _merge_one(args):
         atomic_write_table(tbl, dest)
         st = tbl.column("status").to_numpy()
         res[p] = dict(rows=int(ids.size), reused=int(rid.size), generated=int(need.size),
-                      status_0_1_2=np.bincount(st, minlength=3).tolist(), sha256=sha256_file(dest))
+                      status_0_1_2=np.bincount(st, minlength=3).tolist(), sha256=sha256_file(dest), upstream=up)
         atomic_write_json(res[p], side)
     return k, res
 
@@ -189,11 +206,11 @@ _GEN_INDEX: list = []
 
 
 def merge(cfg: Config, lay: Layout) -> dict:
-    check(lay.stage_done("generation_validated") is not None, "run generation validation first")
+    up = record_digest(lay.require("generation_validated"))
     K = n_text_shards(lay)
     agg = {p: dict(rows=0, reused=0, generated=0, status_0_1_2=[0, 0, 0]) for p in PASSES}
     with _pool(cfg.cpu_workers()) as ex:
-        for k, r in ex.map(_merge_one, [(str(cfg.paths.work), lay.ns, k, lay.is_mock) for k in range(K)], chunksize=4):
+        for k, r in ex.map(_merge_one, [(str(cfg.paths.work), lay.ns, k, lay.is_mock, up) for k in range(K)], chunksize=4):
             for p in PASSES:
                 for key in ("rows", "reused", "generated"):
                     agg[p][key] += r[p][key]
@@ -202,7 +219,8 @@ def merge(cfg: Config, lay: Layout) -> dict:
     for p in PASSES:
         check(agg[p]["rows"] == sel["doc_id"].size, f"{p}: merged {agg[p]['rows']} != selection {sel['doc_id'].size}")
         check(agg[p]["generated"] == int((sel["group"] == 2).sum()), f"{p}: generated count != group C")
-    lay.mark_stage("merged", agg)
+    files = [lay.root / "merged" / p / f"shard_{k:05d}.{e}" for p in PASSES for k in range(K) for e in ("parquet", "json")]
+    lay.mark_stage("merged", agg, inventory(files, lay.root))
     return agg
 
 
@@ -219,6 +237,7 @@ def _strip_one(args):
     for p in PASSES:
         src = lay.root / "merged" / p / f"shard_{k:05d}.parquet"
         dest = lay.d("stripped", p) / f"shard_{k:05d}.parquet"
+        # an existing output is re-verified by strip_shard itself (doc_id, status, text == rule(raw), counts)
         # setting name only selects the rule: any non-WRAP arm -> wiki rule for p1, distill rule for distill
         r = strip_shard(src, dest, "disagreement-aware", p, ltok)
         t = pq.read_table(dest, columns=["rewritten_tokens", "origin", "stripped_tokens_ref"])
@@ -233,7 +252,7 @@ def _strip_one(args):
 
 
 def strip(cfg: Config, lay: Layout) -> dict:
-    check(lay.stage_done("merged") is not None, "run merge first")
+    lay.require("merged")
     K = n_text_shards(lay)
     agg = {p: {} for p in PASSES}
     with _pool(cfg.cpu_workers()) as ex:
@@ -246,7 +265,8 @@ def strip(cfg: Config, lay: Layout) -> dict:
                             d[a] = d.get(a, 0) + b
                     else:
                         agg[p][key] = agg[p].get(key, 0) + int(v)
-    lay.mark_stage("stripped", agg)
+    files = [lay.root / "stripped" / p / f"shard_{k:05d}.parquet" for p in PASSES for k in range(K)]
+    lay.mark_stage("stripped", agg, inventory(files, lay.root))
     return agg
 
 
@@ -257,7 +277,7 @@ def retain(cfg: Config, lay: Layout) -> dict:
     from kys3b.post.assemble import assemble_flat, sort_key_values
     from kys3b.post.collect import collect_pass
 
-    check(lay.stage_done("stripped") is not None, "run strip first")
+    lay.require("stripped")
     check(cfg.lam == 0.0, "λ must be 0")
     K = n_text_shards(lay)
     sel = selection(lay)
@@ -310,7 +330,8 @@ def retain(cfg: Config, lay: Layout) -> dict:
     from kys3b.io import atomic_write_json
 
     atomic_write_json(report, rd / "retention_report.json")
-    lay.mark_stage("retained", report)
+    files = [rd / f"{n}_{p}{e}" for p in PASSES for n, e in (("keep", ".npy"), ("retained", "_doc_ids.npy"))]
+    lay.mark_stage("retained", report, inventory(files + [rd / "retention_report.json"], lay.root))
     return report
 
 
@@ -328,7 +349,7 @@ def _assemble_one(args):
         mask = np.load(rd / f"keep_{p}.npy", mmap_mode="r")
         t = pq.read_table(lay.root / "stripped" / p / f"shard_{k:05d}.parquet")
         sel = np.asarray(mask[offs[k]: offs[k] + t.num_rows])
-        dest = lay.d("final", "strategy") / f"{p}_{k:05d}.parquet"
+        dest = lay.d("final", cfg.release["final"]["strategy_dir_name"]) / f"{p}_{k:05d}.parquet"
         cnt = int(sel.sum())
         if cnt == 0:
             if dest.exists():
@@ -346,7 +367,8 @@ def _assemble_one(args):
 
 
 def assemble(cfg: Config, lay: Layout) -> dict:
-    check(lay.stage_done("retained") is not None, "run retain first")
+    lay.require("retained")
+    lay.require("stripped")
     K = n_text_shards(lay)
     rows = [pq.ParquetFile(lay.root / "stripped" / "p1" / f"shard_{k:05d}.parquet").metadata.num_rows for k in range(K)]
     offs = np.concatenate([[0], np.cumsum(rows)]).tolist()
@@ -356,17 +378,24 @@ def assemble(cfg: Config, lay: Layout) -> dict:
             for p in PASSES:
                 agg[p]["rows"] += r[p][0]
                 agg[p]["train_tokens"] += r[p][1]
-    ret = lay.stage_done("retained")["retention"]
+    ret = lay.require("retained")["retention"]
     for p in PASSES:
         check(agg[p]["rows"] == ret[p]["retained"], f"{p}: wrote {agg[p]['rows']} != retained {ret[p]['retained']}")
         check(agg[p]["train_tokens"] == ret[p]["retained_train_tokens"], f"{p}: token mismatch")
     agg["total_train_tokens"] = agg["p1"]["train_tokens"] + agg["distill"]["train_tokens"]
-    lay.mark_stage("assembled", agg)
+    sdir = lay.root / "final" / cfg.release["final"]["strategy_dir_name"]
+    files = [sdir / f"{p}_{k:05d}.parquet" for k in range(K) for p in PASSES if (sdir / f"{p}_{k:05d}.parquet").exists()]
+    extra = sorted(set(sdir.glob("*")) - set(files))
+    check(not extra, f"unexpected files in {sdir}: {[x.name for x in extra[:5]]} (not written by this assemble)")
+    check(sum(pq.ParquetFile(f).metadata.num_rows for f in files) == agg["p1"]["rows"] + agg["distill"]["rows"],
+          "strategy files row count != retained rows")
+    lay.mark_stage("assembled", agg, inventory(files, lay.root))
     return agg
 
 
 # =========================================================================== 6. shared base
 def base(cfg: Config, lay: Layout) -> dict:
+    lay.require("inputs_verified") if not lay.is_mock else None
     src = lay.inputs / "shared_base"
     man = json.loads((src / "shared_base_manifest.json").read_text())
     dest = lay.d("final", cfg.release["final"]["base_dir_name"])
@@ -383,8 +412,14 @@ def base(cfg: Config, lay: Layout) -> dict:
         docs += t.num_rows
         toks += int(t.column("tokens_llama2").to_numpy().astype(np.int64).sum()) + t.num_rows
     check(docs == man["docs"] and toks == man["train_tokens"], f"base totals {docs}/{toks} != manifest")
+    if not lay.is_mock:
+        check(docs == int(cfg.release["expected"]["shared_base_docs"]), f"base docs {docs} != release")
+        check(toks == int(cfg.release["experiment"]["shared_base_train_tokens"]), f"base tokens {toks} != release")
+    files = [dest / name for name in sorted(man["parts"])]
+    extra = sorted(set(dest.glob("*")) - set(files))
+    check(not extra, f"unexpected files in {dest}: {[x.name for x in extra[:5]]}")
     out = dict(docs=docs, train_tokens=toks, parts=len(man["parts"]))
-    lay.mark_stage("base", out)
+    lay.mark_stage("base", out, inventory(files, lay.root))
     return out
 
 
@@ -393,11 +428,11 @@ def shuffle(cfg: Config, lay: Layout) -> dict:
     from kys3b.io import bucketed_shuffle
     from kys3b.post.mix import check_no_overlap
 
-    check(lay.stage_done("assembled") and lay.stage_done("base"), "run assemble and base first")
+    a_rec, b_rec = lay.require("assembled"), lay.require("base")
     fin = lay.root / "final"
-    bdir, sdir = fin / cfg.release["final"]["base_dir_name"], fin / cfg.release["final"]["strategy_dir_name"]
-    base_paths = sorted(bdir.glob("part_*.parquet"))
-    strat_paths = sorted(sdir.glob("*.parquet"))
+    base_paths = [lay.root / r for r in sorted(b_rec["artifacts"])]
+    strat_paths = [lay.root / r for r in sorted(a_rec["artifacts"])]
+    check(base_paths and strat_paths, "no base or strategy files recorded")
     base_ids = np.concatenate([pq.read_table(p, columns=["orig_doc_id"]).column(0).to_numpy() for p in base_paths])
     strat_ids = np.concatenate([pq.read_table(p, columns=["orig_doc_id"]).column(0).to_numpy() for p in strat_paths])
     check_no_overlap(base_ids, strat_ids)   # the production Step-3 gate (raises on overlap)
@@ -407,48 +442,77 @@ def shuffle(cfg: Config, lay: Layout) -> dict:
     check(prod_rule == int(sp["n_buckets"]),
           f"production bucket rule gives {prod_rule} for this corpus, release pins {sp['n_buckets']}")
     out_dir, tmp_out, tmp = fin / "shuffled", fin / "shuffled.partial", fin / "_shuffle_tmp"
-    done = lay.stage_done("shuffled")
-    if done and out_dir.exists() and len(list(out_dir.glob("part_*.parquet"))) == done["out_shards"]:
-        return done
     for d in (tmp_out, tmp):           # the shuffle is one checkpoint: a partial attempt is redone
         shutil.rmtree(d, ignore_errors=True)
     res = bucketed_shuffle(base_paths + strat_paths, tmp_out, tmp, seed=int(sp["seed"]),
                            rows_per_out_shard=int(sp["rows_per_out_shard"]), n_buckets=int(sp["n_buckets"]))
     shutil.rmtree(tmp, ignore_errors=True)
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
+    if out_dir.exists():          # an earlier (now untrusted) shuffle: derived data, kept aside not deleted
+        os.replace(out_dir, fin / f"shuffled.stale.{time.strftime('%Y%m%dT%H%M%S')}")
     os.replace(tmp_out, out_dir)
-    res["part_sha256"] = {p.name: sha256_file(p) for p in sorted(out_dir.glob("part_*.parquet"))}
+    parts = sorted(out_dir.glob("part_*.parquet"))
+    check(len(parts) == int(res["out_shards"]) and parts, f"shuffle wrote {len(parts)} parts, reported {res['out_shards']}")
+    arts = inventory(parts, lay.root)
+    res["part_sha256"] = {Path(r).name: v[1] for r, v in arts.items()}
     res["inputs"] = dict(base_parts=len(base_paths), strategy_parts=len(strat_paths), base_docs=int(base_ids.size),
                          strategy_rows=int(strat_ids.size))
-    lay.mark_stage("shuffled", res)
+    lay.mark_stage("shuffled", res, arts)
     return res
 
 
 # =========================================================================== 8. tokenize
 def tokenize(cfg: Config, lay: Layout) -> dict:
-    sh = lay.stage_done("shuffled")
-    check(sh is not None, "run shuffle first")
+    sh = lay.require("shuffled", deep=True)
     fin = lay.root / "final" / "shuffled"
-    for name, h in sh["part_sha256"].items():
-        check(sha256_file(fin / name) == h, f"{name} changed since the shuffle")
-    out = lay.d("tokenized")
-    logd = lay.d("reports", "tokenize", "datatrove")
+    up = record_digest(sh)
+    out, logd = lay.root / "tokenized", lay.root / "reports" / "tokenize" / "datatrove"
     nparts = len(sh["part_sha256"])
-    tokjson = cfg.paths.llama2 / "tokenizer.json"
-    cmd = [sys.executable, str(NANOTRON_TOOLS / "preprocess_data_parquet.py"),
-           "--tokenizer-name-or-path", str(tokjson), "--eos-token", "</s>",
-           "--output-folder", str(out), "--logging-dir", str(logd), "--n-tasks", str(nparts),
-           "--workers", str(cfg.cpu_workers()),
-           "parquet", "--dataset", str(fin), "--column", "text", "--glob-pattern", "part_*.parquet"]
-    lay.log("tokenize: " + " ".join(cmd))
-    subprocess.run(cmd, check=True)       # datatrove skip_completed=True -> resumable per task
-    ncomp = len(list((logd / "completions").glob("*")))
-    check(ncomp == nparts, f"datatrove completed {ncomp}/{nparts} tasks")
-    subprocess.run([sys.executable, str(NANOTRON_TOOLS / "fix_ds_metadata.py"), "--output-folder", str(out),
-                    "--tokenizer-dir", str(cfg.paths.llama2)], check=True)
-    res = verify_tokenized(cfg, lay)
-    lay.mark_stage("tokenized", res)
+
+    def set_aside(why):
+        ts = time.strftime("%Y%m%dT%H%M%S")      # never resumed into, never deleted
+        lay.log(f"tokenize: setting earlier outputs aside ({why})")
+        if out.exists():
+            os.replace(out, lay.root / f"tokenized.stale.{ts}")
+        if logd.exists():
+            os.replace(logd, logd.parent / f"datatrove.stale.{ts}")
+
+    src_rec = out / "_SOURCE.json"
+    if out.exists() and (not src_rec.exists() or json.loads(src_rec.read_text()).get("shuffled") != up):
+        set_aside("they belong to a different shuffle")
+    from kys3b.io import atomic_write_json
+
+    for attempt in (1, 2):
+        out.mkdir(parents=True, exist_ok=True)
+        logd.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(dict(shuffled=up), src_rec)
+        tokjson = cfg.paths.llama2 / "tokenizer.json"
+        cmd = [sys.executable, str(NANOTRON_TOOLS / "preprocess_data_parquet.py"),
+               "--tokenizer-name-or-path", str(tokjson), "--eos-token", "</s>",
+               "--output-folder", str(out), "--logging-dir", str(logd), "--n-tasks", str(nparts),
+               "--workers", str(cfg.cpu_workers()),
+               "parquet", "--dataset", str(fin), "--column", "text", "--glob-pattern", "part_*.parquet"]
+        lay.log("tokenize: " + " ".join(cmd))
+        subprocess.run(cmd, check=True)       # datatrove skip_completed=True -> resumable per task
+        ncomp = len(list((logd / "completions").glob("*")))
+        check(ncomp == nparts, f"datatrove completed {ncomp}/{nparts} tasks")
+        subprocess.run([sys.executable, str(NANOTRON_TOOLS / "fix_ds_metadata.py"), "--output-folder", str(out),
+                        "--tokenizer-dir", str(cfg.paths.llama2)], check=True)
+        try:
+            res = verify_tokenized(cfg, lay)
+            break
+        except (StageError, OSError, ValueError, IndexError) as e:
+            if attempt == 2:
+                raise
+            # datatrove trusts its completion markers: a finished-then-damaged output is never rebuilt by
+            # resuming, so the whole tokenization is redone once from scratch
+            set_aside(f"outputs do not verify: {e}")
+    files = [p for p in out.iterdir() if p.is_file() and p.name != "_SOURCE.json"]
+    names = {p.name for p in files}
+    for d in res["ds_sha256"]:
+        for suf in ("", ".index", ".metadata"):
+            check(d + suf in names, f"tokenized output {d + suf} missing")
+    check(len(res["ds_sha256"]) == nparts, "one .ds per shuffled part expected")
+    lay.mark_stage("tokenized", res, inventory(files, lay.root))
     return res
 
 
@@ -498,9 +562,17 @@ def verify_tokenized(cfg: Config, lay: Layout, sample_docs: int = 2000) -> dict:
 
 # =========================================================================== 9. final validation
 def validate_final(cfg: Config, lay: Layout) -> dict:
-    a, b, s, t = (lay.stage_done(x) for x in ("assembled", "base", "shuffled", "tokenized"))
-    check(all((a, b, s, t)), "final validation needs assembled, base, shuffled and tokenized")
+    # deep: every artifact of every stage that feeds the published corpus is re-hashed against its record
+    deep = {x: lay.require(x, deep=True) for x in ("generation_validated", "retained", "assembled", "base",
+                                                    "shuffled", "tokenized")}
+    a, b, s, t = (deep[x] for x in ("assembled", "base", "shuffled", "tokenized"))
     fin = lay.root / "final" / "shuffled"
+    check(sorted(p.name for p in fin.glob("part_*.parquet")) == sorted(s["part_sha256"]),
+          "final/shuffled holds files the shuffle record does not list (or misses some)")
+    check(len(s["part_sha256"]) == int(s["out_shards"]) > 0, "shuffle record part count inconsistent")
+    gv = deep["generation_validated"]
+    check(gv["work_units"] == 2 * len(lay.source_shards()) and len(gv["artifacts"]) == 2 * gv["work_units"],
+          "generation record does not cover every work unit")
     rows = tok = 0
     sp = {}
     h_in = np.zeros(2, np.uint64)
@@ -517,7 +589,7 @@ def validate_final(cfg: Config, lay: Layout) -> dict:
     check(sp.get("original", 0) == b["docs"], "base rows changed in the shuffle")
     check(t["tokens"] == exp_tok - t["empty_text_documents_skipped"],
           "tokenized total != train tokens - empty documents")
-    ret = lay.stage_done("retained")
+    ret = deep["retained"]
     out = dict(rows=rows, corpus_train_tokens=tok, by_source_prompt=sp, base=b, strategy=a,
                strategy_overshoot=int(a["total_train_tokens"] - cfg.target),
                strategy_shortfall=int(max(0, cfg.target - a["total_train_tokens"])),
@@ -527,5 +599,5 @@ def validate_final(cfg: Config, lay: Layout) -> dict:
     from kys3b.io import atomic_write_json
 
     atomic_write_json(out, lay.d("reports") / "FINAL_VALIDATION.json")
-    lay.mark_stage("validated", out)
+    lay.mark_stage("validated", out, inventory([lay.root / "reports" / "FINAL_VALIDATION.json"], lay.root))
     return out

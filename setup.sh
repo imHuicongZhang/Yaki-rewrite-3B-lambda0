@@ -17,16 +17,26 @@ p = placeholder_problems()
 if p:
     print("configs/operator.yaml is not ready:\n  " + "\n  ".join(p)); sys.exit(2)
 PY
-WORK_ROOT="$("$PY0" -c "import re,sys;t=open('configs/operator.yaml').read();print(re.search(r'^work_root:\s*(\S+)',t,re.M).group(1).strip('\"\''))")"
-GPUS="$("$PY0" -c "import re;t=open('configs/operator.yaml').read();print(re.search(r'^gpus:\s*\"?([0-9, ]+)\"?',t,re.M).group(1))")"
+export PYTHONNOUSERSITE=1
+unset PYTHONHOME
+WORK_ROOT="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from l0yaki.config import operator_scalar; print(operator_scalar(sys.argv[2]))' "$REPO" work_root)" || exit 2
+GPUS="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from l0yaki.config import operator_scalar; print(operator_scalar(sys.argv[2]))' "$REPO" gpus)" || exit 2
+LAUNCHER="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from l0yaki.config import operator_scalar
+try: print(operator_scalar("launcher"))
+except Exception: print("local")' "$REPO")"
+[[ "$WORK_ROOT" == /* ]] || { echo "work_root must be an absolute path: $WORK_ROOT"; exit 2; }
 mkdir -p "$WORK_ROOT/reports" "$WORK_ROOT/logs"
-"$PY0" -m l0yaki.envcheck --work-root "$WORK_ROOT" --gpus "$GPUS" || echo "[setup] diagnostics reported FAIL items above (continuing to env creation; ./run.sh re-checks)"
+# hard host problems (arch, glibc, and -- for launcher local -- GPU/driver) stop here, before the env build
+"$PY0" -m l0yaki.envcheck --work-root "$WORK_ROOT" --gpus "$GPUS" --launcher "$LAUNCHER" \
+  || { echo "[setup] STOP: fix the FAIL items above first (nothing was installed or downloaded)"; exit 2; }
 bash scripts/create_env.sh "$WORK_ROOT"
 PY="$WORK_ROOT/envs/rewrite/bin/python"
 export PYTHONPATH="$REPO"
 eval "$("$PY" -c "import shlex;from l0yaki.config import Config;[print(f'export {k}={shlex.quote(v)}') for k,v in Config().runtime_env().items()]")"
 mkdir -p "$TMPDIR"
 "$PY" -m l0yaki.cli fetch
-"$PY" -m l0yaki.envcheck --work-root "$WORK_ROOT" --gpus "$GPUS"
+# the strip self-test again, now with the verified llama-2 tokenizer (changed-text path)
+env -u PYTHONPATH "$PY" -I scripts/env_selftest.py "$REPO" --llama2 "$WORK_ROOT/inputs/tokenizer/llama2"
+"$PY" -m l0yaki.envcheck --work-root "$WORK_ROOT" --gpus "$GPUS" --launcher "$LAUNCHER"
 "$PY" -m l0yaki.cli status >/dev/null
 echo "[setup] done. Next: ./run.sh smoke   then   ./run.sh"

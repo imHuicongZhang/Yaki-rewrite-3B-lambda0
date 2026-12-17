@@ -16,7 +16,7 @@ from .config import REPO, Config
 from .runlayout import Layout
 
 STAGES = ["inputs_verified", "smoke_passed", "generation_validated", "merged", "stripped", "retained",
-          "assembled", "base", "shuffled", "tokenized", "validated", "uploaded"]
+          "assembled", "base", "shuffled", "tokenized", "validated", "export_built", "uploaded"]
 NEXT = {
     None: "./run.sh   (fetch+verify inputs, then smoke test, then production)",
     "inputs_verified": "./run.sh smoke   (on-device smoke test of both prompts)",
@@ -39,9 +39,18 @@ def collect(cfg: Config) -> dict:
     run = Layout(cfg, "run")
     smoke = Layout(cfg, "smoke")
     st = {}
+    problems = {}
     for s in STAGES:
-        rec = (smoke if s == "smoke_passed" else run).stage_done(s)
+        lay = smoke if s == "smoke_passed" else run
+        pr = lay.stage_problems(s)
+        rec = lay.raw_record(s) if not pr else None
         st[s] = rec.get("finished") if rec else None
+        if pr and pr != ["missing"]:
+            problems[s] = pr[:3]
+    att = smoke.stage_dir / "smoke_attempt.json"
+    smoke_attempt = json.loads(att.read_text()) if att.exists() else None
+    if smoke_attempt and smoke_attempt.get("status") != "passed":
+        st["smoke_passed"] = None
     gen = {}
     shards = run.source_shards() if run.source_dir.exists() else []
     for p in ("p1", "distill"):
@@ -57,7 +66,8 @@ def collect(cfg: Config) -> dict:
         input_revision=cfg.release["inputs"]["revision"], model=cfg.release["model"]["hf_repo"],
         model_revision=cfg.release["model"]["revision"],
         prompts={p: cfg.gen["prompts"][p]["sha256"] for p in ("p1", "distill")}, lam=cfg.lam,
-        stages=st, current_stage=last, generation=gen, active_claims=claims,
+        stages=st, current_stage=last, generation=gen, active_claims=claims, untrusted_records=problems,
+        smoke_attempt={k: smoke_attempt.get(k) for k in ("attempt_id", "status", "started", "ended")} if smoke_attempt else None,
         live_workers=live_workers(run) if run.workers_dir.exists() else [],
         last_error=err.read_text()[-3000:] if err.exists() else None,
         next_action=NEXT.get(last, "./run.sh   (resumes at the first unfinished stage)"),
@@ -90,6 +100,8 @@ Updated {s['updated']} · code {s['code_commit'][:12]}{' (dirty)' if s['code_dir
 
 Generation units (10,000-row shards): p1 {g['p1']['units_done']}/{g['p1']['units_total']}, distill {g['distill']['units_done']}/{g['distill']['units_total']}
 Live workers: {len(s['live_workers'])} · active claims: {len(s['active_claims'])}
+Latest smoke attempt: {(s['smoke_attempt'] or {}).get('status', 'none')}
+Untrusted stage records (recomputed by ./run.sh): {', '.join(s['untrusted_records']) or 'none'}
 Last error: {('see state.json') if s['last_error'] else 'none'}
 
 READY on the Hub: {'YES ' + json.dumps({k: s['uploaded'][k] for k in ('repo', 'verified_commit')}) if s['uploaded'] else 'no'}

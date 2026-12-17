@@ -32,13 +32,17 @@ def test_gate_refuses_mock_record(cfg):
 
 
 def test_gate_refuses_other_release(cfg):
+    from l0yaki.smoke import begin_attempt, end_attempt
+
     lay = Layout(cfg, "smoke")
-    lay.mark_stage("smoke_passed", dict(passed=True, backend="vllm", runtime={}))
+    a = begin_attempt(lay)
+    lay.mark_stage("smoke_passed", dict(passed=True, backend="vllm", runtime={}, attempt_id=a))
+    end_attempt(lay, a, "passed", None)
     rec = json.loads((lay.root / "_stages/smoke_passed.json").read_text())
     rec["release_sha256"] = "0" * 64
     (lay.root / "_stages/smoke_passed.json").write_text(json.dumps(rec))
-    with pytest.raises(RuntimeError, match="different release"):
-        smoke_gate(cfg)
+    with pytest.raises(RuntimeError, match="release_sha256 changed"):
+        smoke_gate(cfg, runtime={})
 
 
 def test_no_mock_smoke(cfg):
@@ -76,19 +80,25 @@ def test_fetch_treats_silent_partial_snapshot_as_transient(monkeypatch, tmp_path
     import l0yaki.fetch as f
     from l0yaki.config import Config
 
+    import hashlib
+
     monkeypatch.setattr("time.sleep", lambda s: None)
     cfg = Config(work_root_override=str(tmp_path), mock=True)
     dest = cfg.paths.inputs
     n = {"calls": 0}
+    sums = hashlib.sha256(b"x").hexdigest() + "  lambda0/a.bin\n"
+    dig = hashlib.sha256(sums.encode()).hexdigest()
+    cfg.release["inputs"].update(sha256sums_sha256=dig, files=1, bytes=1, data_revision="d" * 40)
 
     def fake_snapshot(**kw):
         n["calls"] += 1
         (dest / "manifests").mkdir(parents=True, exist_ok=True)
+        (dest / "lambda0").mkdir(parents=True, exist_ok=True)
         if n["calls"] >= 2:
-            (dest / "a.bin").write_bytes(b"x")
-        if n["calls"] >= 1:
-            import hashlib
-            (dest / "manifests/SHA256SUMS").write_text(hashlib.sha256(b"x").hexdigest() + "  a.bin\n")
+            (dest / "lambda0/a.bin").write_bytes(b"x")
+            (dest / "INPUTS_READY.json").write_text(json.dumps(dict(inputs_ready=True, sha256sums_sha256=dig,
+                                                                    data_revision="d" * 40)))
+        (dest / "manifests/SHA256SUMS").write_text(sums)
         return str(dest)
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot)

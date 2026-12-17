@@ -4,7 +4,7 @@ This document is self-contained: someone holding only this repository and access
 
 ## 1. The experiment
 
-*Know Your Sources* (ICLR-template submission `Know_Your_Sources.pdf`, sha256 `a7aed70a…81b5`), 3B model, 600M-document pool.
+*Know Your Sources: Data Selection Matters when Rewriting for Data-Constrained Pretraining* (`Know_Your_Sources.pdf`, sha256 `a7aed70a…81b5`; page header "Under review as a conference paper at ICLR 2027", anonymous submission, PDF dated 2026-09-26), 3B model, 600M-document pool.
 
 - **Selection:** the disagreement-aware strategy selects source documents by u = q + λ√v, where q is the mean and v the variance of three quality percentiles (fastText, FineWeb-Edu, ModernBERT). The paper uses λ=0.5.
 - **This ablation** sets **λ=0**. The selection was already made: 10,236,834 documents and 20,000,000,790 train tokens, doc_ids sha256 `192569dd…5075`. This repository never changes it.
@@ -56,9 +56,9 @@ Statuses 0 and 1 are completed attempts and are never retained, exactly as in pr
 
 | stage | what | key checks |
 |---|---|---|
-| fetch | `snapshot_download` of `wytro/3B-rewrite` at the **pinned commit** `81af93f5…` (3,207 data files, 39.4 GB); Qwen2.5-7B-Instruct at `a09a35458c702b33eeacc393d103063234e8bc28` | every file sha256 against `manifests/SHA256SUMS` / `release.yaml`; inputs set read-only |
-| smoke gate | needs a passed `./run.sh smoke` under the same `release.yaml` and vLLM/torch/transformers | refuses otherwise |
-| generate | one worker per GPU; units = (pass, 10k-doc shard) claims in shared storage | engine kwargs exactly production's; effective defaults read back and compared; `quantization=None`; bf16 |
+| fetch | `snapshot_download` of `wytro/3B-rewrite` at the **pinned commit** `81af93f5…` (3,207 data files, 39.4 GB); Qwen2.5-7B-Instruct at `a09a35458c702b33eeacc393d103063234e8bc28` | `manifests/SHA256SUMS` itself pinned by digest `93b87be3…` in `release.yaml`; `INPUTS_READY.json` must name that digest and data revision `59901dc7…`; strict sums parsing (no duplicates, absolute or `..` paths); exact file count and bytes; every file sha256; stale extra files in the consumed directories refused; a cache from another revision refused; table schemas checked; inputs set read-only |
+| smoke gate | needs the **latest** `./run.sh smoke` attempt to have passed, under the same `release.yaml`, inputs and vLLM/torch/transformers | starting a new attempt revokes the previous pass at once; every production worker re-checks the gate before loading the model and again against its own GPU class, compute capability, attention backend and effective engine (Slurm workers included); a GPU-count change does not need a new smoke |
+| generate | one TP=1 worker per allocated GPU; `gpus` are ordinals **within** the allocation (`CUDA_VISIBLE_DEVICES`, indices or UUIDs); units = (pass, 10k-doc shard) claims in shared storage | each worker must see exactly one CUDA device; engine kwargs exactly production's; effective values read back and compared, failing closed when a value cannot be read; `quantization=None`; bf16; the attention backend vLLM actually chose is parsed from the worker's own log and recorded |
 | validate_generation | every unit present, task hash matches, rows = input rows | |
 | merge | 1,024 shards per pass: reused records plus new records, aligned with the selection | each doc exactly once per pass |
 | strip | production `strip_shard` (p1 prefix and instruction leak; distill 120-character preamble) | reused rows must reproduce production's stripped counts exactly |
@@ -68,7 +68,7 @@ Statuses 0 and 1 are completed attempts and are never retained, exactly as in pr
 | shuffle | `check_no_overlap`, then `bucketed_shuffle(seed 42, 16 buckets, 500k rows/part)` | row and token conservation |
 | tokenize | vendored Nanotron `preprocess_data_parquet.py` (datatrove 0.5.0, Llama-2, `</s>` appended, no BOS) + `fix_ds_metadata.py` | exact token totals; every doc ends in id 2; no doc starts with BOS; a sample re-encoded exactly |
 | validate_final | `FINAL_VALIDATION.json` | |
-| upload | to `<YAKI_HF_NAMESPACE>/<OUTPUT_DATASET_NAME>` | remote size and sha256 checked; `READY.json` uploaded **last** |
+| upload | to `output_repo` (must be in the logged-in user's own namespace or one of their orgs; never the input repo) with `output_private` (a YAML boolean) | the export is an explicit payload list taken from the stage records (no Hub cache, no `READY.json`, no stale files in `SHA256SUMS`); token must have write scope; an existing repo's visibility must match and is never changed; foreign files refuse the upload; the full remote set is checked by size, LFS sha256 and git blob id; `READY.json` is committed **last** with a parent-commit guard, then the final revision is re-verified |
 
 **Budgets.** The source selection is 20.0B train tokens. Retention targets 10e9 rewritten train tokens (Σ(tokens+1)), with whole documents and stopping at the first sum ≥ target. With the 10B base the corpus is ≈20B.
 
@@ -78,12 +78,14 @@ The "+1" per document is the `</s>` appended by the tokenizer. Documents whose s
 
 ## 4. Resumability
 
-- **Atomic writes:** every unit and stage writes to a temporary name and renames into place. Stage records live in `<WORK_ROOT>/run/_stages/*.json` and carry the release.yaml sha256.
+- **Atomic writes:** every unit and stage writes to a temporary name and renames into place.
+- **Stage records** (`<WORK_ROOT>/run/_stages/*.json`) are bound to the namespace, stage, release.yaml sha256, input identity (revision and `SHA256SUMS` digest), the digests of the records they depend on, the post-processing runtime, and an inventory (size and sha256) of every file the stage produced. A record is trusted only if all of these still hold; downstream stages and the publisher re-check the inventories (a deep, hashing check before export). An untrusted record is moved to `_stages/invalid/` with the reason and only that stage and its dependents are recomputed; valid upstream results are kept.
+- **One controller:** `./run.sh` and `./run.sh smoke` hold a controller claim on the namespace, so two controllers cannot interleave stages.
 - **Claims:**
   - exclusive-create files with a heartbeat every 300 s, considered stale after 1800 s;
-  - a dead worker on the same host is detected immediately by pid and start time;
+  - a dead worker on the same host is detected immediately by pid, process start time and boot id (a reused pid or a zombie counts as dead);
   - Slurm jobs are checked with `squeue`.
-- **Interrupted units** are re-done. A finished unit whose task hash (prompt, model, engine, sampling, input sha256, runtime) differs is an **error**, never a silent regeneration.
+- **Interrupted units** are re-done. A finished unit whose task hash (prompt, model, engine, sampling, input sha256, runtime) differs is an **error**, never a silent regeneration. A finished unit whose output bytes no longer match its sidecar is moved to `generation/_quarantine/` and regenerated.
 - **Worker count:** changing the number of GPUs changes only throughput; the set of units is fixed. Tests show 1 interrupted worker plus a resume, and 3 concurrent workers, give byte-identical outputs with the mock backend.
 - **Restart:** re-running `./run.sh` skips completed stages.
 - **Status files:** `STATUS.md`, `state.json`, `HANDOFF.md` and `RUNBOOK.md` under `<WORK_ROOT>` are rewritten after every stage and by `./run.sh status`. They give counts, workers, the last error and the next action.
@@ -109,13 +111,15 @@ Details: `reports/ENVIRONMENT_GB200.md` in the input package.
 | test file | what it covers |
 |---|---|
 | `test_static.py` | placeholder and credential rejection; no preparer-site paths in runtime files; λ audit (hidden default 0.5 never used; key == q); prompt bytes and hashes; chat template and token overheads (150/185); distill reads original text; WRAP prompts unreachable |
-| `test_e2e_mock.py` | resume after interrupt and SIGKILL; 1 vs 3 workers byte-identical; full post-processing; independent re-implementation of λ=0 retention including ties and a partial distill top-up; tokenization (EOS, no BOS, exact counts); idempotent resume; mock never exportable |
+| `test_e2e_mock.py` | resume after interrupt and SIGKILL (including a worker killed while holding a claim); 1 vs 2 vs 3 workers byte-identical; task-hash changes refused; corrupted units quarantined and regenerated; targeted recovery of one stage; full post-processing; independent re-implementation of λ=0 retention including ties and a partial distill top-up; tokenization (EOS, no BOS, exact counts); idempotent resume; mock never exportable |
 | `test_gates.py` | the smoke gate refuses no-smoke, mock or other-release records; the mock backend cannot write the production namespace |
+| `test_audit_fixes.py` | the 2026-12-16 audit: pandas pinned and the vendored strip working on int32 tables; explicit export payload; fake-Hub upload with interruptions (during upload, after verification, after remote READY), identity, token scope, visibility, foreign files and the parent-commit guard; stage-record binding (marker-only records, same-size corruption, upstream changes, controller lock); smoke attempts and device/engine/runtime binding; input-cache verification (empty, truncated, stale, corrupt, partial, other revision, unsafe sums lines); GPU ordinal mapping (indices and UUIDs) for local and Slurm; effective-engine and envcheck failing closed; liveness (zombies, reused pids); operator-file parsing |
 | `test_retention_reference.py` | *preparer site only*: the retention path reproduces production DA (λ=0.5) retained ids for both passes and the total 10,000,000,041 exactly |
 
-**Still to confirm on the GB200:**
-- environment creation on aarch64;
-- `./run.sh smoke`: real generation, the attention backend and the effective-engine read-back;
+**Still to confirm on the GB200** (CPU tests cannot show these):
+- environment creation on aarch64 (the wheel set resolves binary-only for cp311 aarch64; installing and importing it has not been tried on aarch64);
+- `./run.sh smoke`: real generation, the attention backend actually selected on sm_100 and the effective-engine read-back;
+- for Slurm: that each array task sees exactly one GPU and passes the smoke gate;
 - throughput;
 - the full run.
 

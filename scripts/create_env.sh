@@ -8,6 +8,9 @@
 #   under <WORK_ROOT>/cache) or from a python3.11 on PATH (`-m venv`).
 # * Installs EXACTLY requirements/runtime.<arch>.hashes.txt with --no-deps --only-binary=:all:
 #   --require-hashes: no resolver, no source builds, no unpinned packages.
+# * Isolated: PYTHONNOUSERSITE=1, PYTHONPATH/PYTHONHOME unset; venvs never see system site-packages.
+# * Fatal unless: every lock pin matches, `pip check` is clean, and scripts/env_selftest.py passes
+#   (essential imports incl. pandas, isolation, a real vendored strip_shard on an int32 Parquet).
 set -euo pipefail
 WORK_ROOT="${1:?usage: create_env.sh <WORK_ROOT>}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,7 +20,8 @@ LOCK="$REPO/requirements/runtime.${ARCH}.hashes.txt"
 [[ -f "$LOCK" ]] || { echo "[env] no lock for architecture $ARCH ($LOCK)"; exit 2; }
 export PIP_CACHE_DIR="$WORK_ROOT/cache/pip" CONDA_PKGS_DIRS="$WORK_ROOT/cache/conda_pkgs" TMPDIR="$WORK_ROOT/cache/tmp"
 mkdir -p "$WORK_ROOT/envs" "$PIP_CACHE_DIR" "$CONDA_PKGS_DIRS" "$TMPDIR"
-unset PYTHONPATH PYTHONHOME PIP_REQUIRE_VIRTUALENV
+unset PYTHONPATH PYTHONHOME PIP_REQUIRE_VIRTUALENV PIP_USER PIP_TARGET PIP_PREFIX
+export PYTHONNOUSERSITE=1
 
 verify() {
   "$ENV/bin/python" - "$REPO" <<'PY'
@@ -39,11 +43,20 @@ print(f"[env] {len(want)} pinned packages match the lock (python {sys.version.sp
 PY
 }
 
+selftest() {
+  "$ENV/bin/python" -m pip check || { echo "[env] FAIL: pip check reports broken requirements (see above)"; return 1; }
+  "$ENV/bin/python" -I "$REPO/scripts/env_selftest.py" "$REPO" "$@"
+}
+
+if [[ -e "$ENV" && ! -x "$ENV/bin/python" ]]; then
+  echo "[env] $ENV exists but is not a Python environment. It is NOT modified or removed; move it aside yourself."
+  exit 3
+fi
 if [[ -x "$ENV/bin/python" ]]; then
-  echo "[env] $ENV exists; verifying"
-  if verify; then "$ENV/bin/python" -m pip check || true; exit 0; fi
-  echo "[env] the existing environment does not match the lock. It is NOT modified or removed."
-  echo "[env] Move it aside yourself (e.g. mv $ENV $ENV.old) and re-run ./setup.sh."
+  echo "[env] $ENV exists; verifying (never modified)"
+  if verify && selftest; then exit 0; fi
+  echo "[env] the existing environment does not match the lock or fails the self-test. It is NOT modified or removed."
+  echo "[env] Move it aside yourself (e.g. mv \"$ENV\" \"$ENV.old\") and re-run ./setup.sh."
   exit 3
 fi
 
@@ -56,7 +69,8 @@ if [[ -n "$CONDA" ]]; then
   "$CONDA" create -y -p "$ENV" --override-channels -c conda-forge "python=3.11" pip
 elif command -v python3.11 >/dev/null; then
   echo "[env] creating $ENV with $(command -v python3.11) -m venv"
-  python3.11 -m venv "$ENV"
+  python3.11 -m venv --without-pip "$ENV"
+  "$ENV/bin/python" -m ensurepip --upgrade
 else
   echo "[env] need conda/mamba/micromamba or python3.11 on PATH"; exit 2
 fi
@@ -64,5 +78,5 @@ fi
 "$ENV/bin/python" -m pip install --only-binary=:all: "pip==26.2.1" "setuptools==65.5.0" "wheel==0.48.0"
 "$ENV/bin/python" -m pip install --no-deps --only-binary=:all: --require-hashes -r "$LOCK"
 verify
-"$ENV/bin/python" -m pip check || echo "[env] WARNING: pip check reported issues (see above); the lock is the production freeze"
+selftest || { echo "[env] FAIL: the new environment is not usable (see above). It is left in place for inspection."; exit 4; }
 echo "[env] created $ENV"

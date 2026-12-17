@@ -156,3 +156,79 @@ def test_namespace_markers_prevent_confusion(built, tmp_path):
     (tmp_path / "run" / "NAMESPACE").write_text("smoke\n")
     with pytest.raises(RuntimeError):
         Layout(cfg, "run")
+
+
+# ------------------------------------------------------------------ audit 2026-12-16: issues 3 and 9
+def test_interrupted_claim_at_sync_point_then_other_worker_counts(built, tmp_path):
+    root, _ = built
+    C = tmp_path / "C"
+    mockdata.build(C)
+    hook = tmp_path / "claimed.txt"
+    p = subprocess.Popen([sys.executable, "-m", "l0yaki.generate", "--backend", "mock", "--namespace", "mock",
+                          "--work-root", str(C)], cwd=REPO, env=dict(_env(), L0_TEST_PAUSE_AFTER_CLAIM=str(hook)),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    for _ in range(600):
+        if hook.exists():
+            break
+        time.sleep(0.1)
+    assert hook.exists(), "worker never reached the synchronisation point"
+    pname, shard, _pid = hook.read_text().split()
+    claim_files = list((C / "mock_run/generation/_claims").glob("*.claim"))
+    assert len(claim_files) == 1                       # the claim is held, nothing written for that unit yet
+    assert not (C / f"mock_run/generation/{pname}/shard_{int(shard):05d}.parquet").exists()
+    p.send_signal(signal.SIGKILL)
+    p.wait()
+    assert claim_files[0].exists()                     # a dead worker's claim stays behind ...
+    ps = [_worker(C, bg=True) for _ in range(2)]       # ... and is reclaimed at once by a different worker count
+    for x in ps:
+        assert x.wait() == 0
+    ref = _outputs(root / "B") or (_worker(root / "B"), _outputs(root / "B"))[1]
+    assert _outputs(C) == ref                          # identical unit set and bytes
+    # a changed task hash is refused, never silently regenerated or reused
+    side = sorted((C / "mock_run/generation/p1").glob("shard_*.json"))[0]
+    m = json.loads(side.read_text())
+    m["task_hash"] = "0" * 64
+    side.write_text(json.dumps(m))
+    r = subprocess.run([sys.executable, "-m", "l0yaki.generate", "--backend", "mock", "--namespace", "mock",
+                        "--work-root", str(C)], cwd=REPO, env=_env(), capture_output=True, text=True)
+    assert r.returncode != 0 and "different task configuration" in r.stderr
+
+
+def test_corrupted_generation_unit_is_quarantined_and_regenerated(tmp_path):
+    D = tmp_path / "D"
+    mockdata.build(D)
+    _worker(D)
+    before = _outputs(D)
+    out = sorted((D / "mock_run/generation/distill").glob("shard_*.parquet"))[0]
+    b = bytearray(out.read_bytes())
+    b[len(b) // 2] ^= 0xFF                            # same-size corruption
+    out.write_bytes(bytes(b))
+    _worker(D)
+    assert _outputs(D) == before                       # regenerated (mock is deterministic)
+    q = list((D / "mock_run/generation/_quarantine").rglob("*.parquet"))
+    assert len(q) == 1 and q[0].read_bytes() == bytes(b)   # the corrupt file is kept, not deleted
+
+
+def test_targeted_recovery_preserves_valid_results(built):
+    root, _ = built
+    A = root / "A"
+    st = A / "mock_run/_stages"
+    shuffled = {p.name: p.stat().st_mtime_ns for p in (A / "mock_run/final/shuffled").glob("*.parquet")}
+    # a deleted intermediate shard: only `merged` is recomputed; identical content keeps downstream valid
+    (A / "mock_run/merged/p1/shard_00001.parquet").unlink()
+    r = subprocess.run([sys.executable, "-m", "l0yaki.cli", "run", "--mock", "--work-root", str(A), "--no-upload"],
+                       cwd=REPO, env=_env(), capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    inv = [p.name for p in (st / "invalid").glob("*.json")]
+    assert any(n.startswith("merged.") for n in inv) and not any(n.startswith("shuffled.") for n in inv)
+    assert {p.name: p.stat().st_mtime_ns for p in (A / "mock_run/final/shuffled").glob("*.parquet")} == shuffled
+    # a deleted tokenized shard: tokenization is redone (old outputs kept aside), the shuffle is not
+    ds = sorted((A / "mock_run/tokenized").glob("*.ds"))[0]
+    ds.unlink()
+    r = subprocess.run([sys.executable, "-m", "l0yaki.cli", "run", "--mock", "--work-root", str(A), "--no-upload"],
+                       cwd=REPO, env=_env(), capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    assert ds.exists() and list((A / "mock_run").glob("tokenized.stale.*"))
+    assert {p.name: p.stat().st_mtime_ns for p in (A / "mock_run/final/shuffled").glob("*.parquet")} == shuffled
+    v = json.loads((st / "validated.json").read_text())
+    assert v["tokenized_tokens"] == json.loads((st / "tokenized.json").read_text())["tokens"]

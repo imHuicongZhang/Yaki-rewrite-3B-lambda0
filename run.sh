@@ -16,7 +16,9 @@ p = placeholder_problems()
 if p:
     print("configs/operator.yaml is not ready:\n  " + "\n  ".join(p)); sys.exit(2)
 PY
-WORK_ROOT="$(python3 -c "import re;t=open('configs/operator.yaml').read();print(re.search(r'^work_root:\s*(\S+)',t,re.M).group(1).strip('\"\''))")"
+export PYTHONNOUSERSITE=1
+unset PYTHONHOME
+WORK_ROOT="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from l0yaki.config import operator_scalar; print(operator_scalar(sys.argv[2]))' "$REPO" work_root)" || exit 2
 PY="$WORK_ROOT/envs/rewrite/bin/python"
 [[ -x "$PY" ]] || { echo "environment missing: run ./setup.sh first"; exit 2; }
 export PYTHONPATH="$REPO"

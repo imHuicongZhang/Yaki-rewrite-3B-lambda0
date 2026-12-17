@@ -25,7 +25,13 @@ inputs:
   hf_repo: wytro/3B-rewrite
   repo_type: dataset
   revision: 81af93f545b43fcb869ede2535c6821adf3f5552   # commit that added INPUTS_READY.json (data verified at 59901dc7)
+  data_revision: 59901dc7be1b95100b9a5daf2e6d1fd57f7249c6   # parent of `revision`: the data commit (revision adds INPUTS_READY.json only)
   sha256sums: manifests/SHA256SUMS                   # path inside the input repo
+  sha256sums_sha256: 93b87be3741c5e8d316a8ca95bc37df95d25c51e37fc94533bbb01142df9affa   # digest of that manifest (pinned)
+  ready_file: INPUTS_READY.json                      # must say inputs_ready: true for this manifest digest + data_revision
+  files: 3207                                        # entries in SHA256SUMS
+  bytes: 39392439839                                 # total bytes of those files
+  consumed_dirs: [lambda0, manifests, shared_base, tokenizer]   # no file outside SHA256SUMS may exist here
 
 model:
   hf_repo: Qwen/Qwen2.5-7B-Instruct
@@ -102,6 +108,9 @@ expected:                                            # verified at preparation t
   lambda0_doc_ids_sha256: 192569dd3dd541cbc667dacebe4d102fe2e68cffafa0fefea1013a69e8675075
   shared_base_docs: 10527887
   lambda0_text_shards: 1024
+  to_rewrite_shards: 55
+  work_units: 110                                    # (pass, to_rewrite shard) units
+  pass_tasks: 1091138
 
 production_effective_engine:                         # read from the 242 engine starts of array 1062973 (vLLM 0.22.0)
   attention_backend_h100_h200: FLASH_ATTN            # FA3 sm_90a; NOT available on Blackwell (sm_100) -> vLLM selects another backend

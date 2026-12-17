@@ -6,7 +6,10 @@
 # The mock backend is a labelled CPU double; these tests say nothing about GPU inference.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"; cd "$REPO"
-WR="${1:-$(python3 -c "import re;t=open('configs/operator.yaml').read();print(re.search(r'^work_root:\s*(\S+)',t,re.M).group(1).strip('\"\''))")}"
+export PYTHONNOUSERSITE=1
+if [[ $# -ge 1 ]]; then WR="$1"; else
+WR="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from l0yaki.config import operator_scalar; print(operator_scalar(sys.argv[2]))' "$REPO" work_root)" || exit 2
+fi
 PY="$WR/envs/rewrite/bin/python"
 [[ -x "$PY" ]] || { echo "environment missing: run ./setup.sh first"; exit 2; }
 TD="$WR/cache/testdeps"

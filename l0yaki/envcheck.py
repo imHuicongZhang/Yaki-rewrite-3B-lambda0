@@ -45,12 +45,24 @@ def gpus() -> dict:
                 visible=os.environ.get("CUDA_VISIBLE_DEVICES"))
 
 
+ESSENTIAL_IMPORTS = ("torch", "vllm", "transformers", "tokenizers", "pyarrow", "numpy", "pandas", "datatrove",
+                     "huggingface_hub", "yaml", "safetensors", "sentencepiece")
+
+
 def env_stack(py: Path) -> dict:
     if not py.exists():
         return dict(exists=False)
-    code = ("import json,sys,platform;d={'python':sys.version.split()[0],'machine':platform.machine()}\n"
-            "for m in ('torch','vllm','transformers','tokenizers','pyarrow','numpy','datatrove','huggingface_hub','flashinfer'):\n"
+    lock = Path(__file__).resolve().parents[1] / "requirements" / "runtime.lock.txt"
+    code = ("import json,sys,platform,re,importlib.metadata as md;d={'python':sys.version.split()[0],'machine':platform.machine()}\n"
+            f"for m in {ESSENTIAL_IMPORTS!r}:\n"
             "  try:\n    mod=__import__(m);d[m]=getattr(mod,'__version__','?')\n  except Exception as e:\n    d[m]='MISSING: '+type(e).__name__\n"
+            "want={}\n"
+            f"for ln in open({str(lock)!r}):\n"
+            "  ln=ln.strip()\n"
+            "  if ln and not ln.startswith('#') and '==' in ln:\n    n,v=ln.split('==');want[re.sub(r'[-_.]+','-',n).lower()]=v\n"
+            "have={re.sub(r'[-_.]+','-',x.metadata['Name']).lower():x.version for x in md.distributions()}\n"
+            "d['lock_mismatch']=sorted(f'{n}: want {v} have {have.get(n)}' for n,v in want.items() if have.get(n)!=v)\n"
+            "d['lock_entries']=len(want)\n"
             "try:\n  import torch;d['torch_cuda']=torch.version.cuda;d['cuda_available']=torch.cuda.is_available();"
             "d['devices']=[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())];"
             "d['capabilities']=[list(torch.cuda.get_device_capability(i)) for i in range(torch.cuda.device_count())];"
@@ -96,7 +108,11 @@ def collect(work_root: Path | None) -> dict:
     return d
 
 
-def verdicts(d: dict, n_gpus_requested: int | None = None) -> list[tuple[str, str, str]]:
+def verdicts(d: dict, n_gpus_requested: int | None = None, launcher: str = "local") -> list[tuple[str, str, str]]:
+    """launcher=local: THIS host runs the GPU workers, so GPU/driver/CUDA problems are FAIL.
+    launcher=slurm: this may be a login node without GPUs; GPU items are INFO here and every worker
+    re-checks its own device (exactly one visible, CUDA available) before loading the model."""
+    gpu_lvl = "FAIL" if launcher == "local" else "INFO"
     v = []
     add = lambda lvl, k, msg: v.append((lvl, k, msg))  # noqa: E731
     add("PASS" if d["machine"] in ("aarch64", "x86_64") else "FAIL", "arch", d["machine"])
@@ -110,17 +126,21 @@ def verdicts(d: dict, n_gpus_requested: int | None = None) -> list[tuple[str, st
         add("WARN", "glibc", gl or "unknown")
     g = d["gpu"]
     if not g.get("ok"):
-        add("FAIL", "gpu", g.get("error", "no GPUs"))
+        add(gpu_lvl, "gpu", g.get("error", "no GPUs") + ("" if launcher == "local" else
+                                                          " (launcher slurm: checked on the worker nodes)"))
     else:
         names = sorted({x["name"] for x in g["gpus"]})
         add("PASS", "gpu", f"{len(g['gpus'])} visible: {names}; compute_cap {sorted({x['compute_cap'] for x in g['gpus']})}")
         drv = int(g["gpus"][0]["driver"].split(".")[0])
-        add("PASS" if drv >= MIN_DRIVER else "FAIL", "driver", f"{g['gpus'][0]['driver']} (need >= {MIN_DRIVER} for CUDA 13.x)")
+        add("PASS" if drv >= MIN_DRIVER else gpu_lvl, "driver", f"{g['gpus'][0]['driver']} (need >= {MIN_DRIVER} for CUDA 13.x)")
         mem = min(x["memory_mib"] for x in g["gpus"]) / 1024
-        add("PASS" if mem >= 70 else "FAIL", "gpu_memory", f"min {mem:.0f} GiB per GPU (0.85 x memory for a 7B bf16 model + KV cache at 32k)")
-        if n_gpus_requested:
-            add("PASS" if n_gpus_requested <= len(g["gpus"]) else "FAIL", "gpu_count",
-                f"operator requests {n_gpus_requested}, {len(g['gpus'])} visible")
+        add("PASS" if mem >= 70 else gpu_lvl, "gpu_memory", f"min {mem:.0f} GiB per GPU (0.85 x memory for a 7B bf16 model + KV cache at 32k)")
+        vis = g.get("visible")
+        n_alloc = len([x for x in vis.split(",") if x.strip()]) if vis is not None else len(g["gpus"])
+        if n_gpus_requested and launcher == "local":
+            add("PASS" if n_gpus_requested <= n_alloc else "FAIL", "gpu_count",
+                f"operator requests {n_gpus_requested} ordinal(s); this allocation has {n_alloc} "
+                f"(CUDA_VISIBLE_DEVICES={vis!r})")
     if "disk_free_gb" in d:
         add("PASS" if d["disk_free_gb"] >= NEED_DISK_GB else "FAIL", "disk", f"{d['disk_free_gb']} GB free at WORK_ROOT (need {NEED_DISK_GB})")
     if "ram_total_gb" in d:
@@ -133,10 +153,28 @@ def verdicts(d: dict, n_gpus_requested: int | None = None) -> list[tuple[str, st
     add("PASS" if t.get("gcc") else "WARN", "gcc", (d.get("gcc") or "missing") + " (Triton/torch.compile JIT needs a C compiler)")
     e = d.get("rewrite_env", {})
     if e.get("exists"):
-        ok = e.get("vllm") == "0.22.0" and str(e.get("torch", "")).startswith("2.11.0") and e.get("torch_cuda") == "13.0"
+        if e.get("error"):
+            add("FAIL", "rewrite_env", f"could not inspect the environment: {e['error'][-300:]}")
+            return v
+        ok = (e.get("python", "").startswith("3.11.") and e.get("vllm") == "0.22.0"
+              and str(e.get("torch", "")).startswith("2.11.0") and e.get("torch_cuda") == "13.0"
+              and e.get("transformers") == "4.57.6")
         add("PASS" if ok else "FAIL", "rewrite_env",
             f"python {e.get('python')} vllm {e.get('vllm')} torch {e.get('torch')} cuda {e.get('torch_cuda')} "
-            f"transformers {e.get('transformers')} datatrove {e.get('datatrove')} cuda_available={e.get('cuda_available')}")
+            f"transformers {e.get('transformers')} datatrove {e.get('datatrove')} pandas {e.get('pandas')}")
+        missing = [m for m in ESSENTIAL_IMPORTS if str(e.get(m, "MISSING")).startswith("MISSING")]
+        add("FAIL" if missing else "PASS", "imports", f"cannot import {missing}" if missing else
+            f"{len(ESSENTIAL_IMPORTS)} essential modules import")
+        mm = e.get("lock_mismatch")
+        add("FAIL" if mm or mm is None else "PASS", "lock",
+            f"{len(mm)} package(s) differ from requirements/runtime.lock.txt: {mm[:5]}" if mm else
+            ("lock not checked" if mm is None else f"{e.get('lock_entries')} pins match"))
+        ca = e.get("cuda_available")
+        if ca is True:
+            add("PASS", "cuda", f"torch sees {len(e.get('devices') or [])} device(s): {sorted(set(e.get('devices') or []))}")
+        else:
+            add(gpu_lvl, "cuda", f"torch.cuda.is_available()={ca} {e.get('torch_cuda_error', '')}".strip()
+                + ("" if launcher == "local" else " (launcher slurm: each worker re-checks on its node)"))
         caps = e.get("capabilities") or []
         archs = e.get("arch_list") or []
         if caps:
@@ -154,11 +192,12 @@ def main(argv=None) -> int:
     ap.add_argument("--work-root", default=None)
     ap.add_argument("--gpus", default=None)
     ap.add_argument("--json", default=None)
+    ap.add_argument("--launcher", choices=["local", "slurm"], default="local")
     a = ap.parse_args(argv)
     wr = Path(a.work_root) if a.work_root else None
     d = collect(wr)
     n = len([x for x in (a.gpus or "").split(",") if x.strip()]) or None
-    v = verdicts(d, n)
+    v = verdicts(d, n, a.launcher)
     d["verdicts"] = v
     for lvl, k, msg in v:
         print(f"{lvl:5s} {k:18s} {msg}")

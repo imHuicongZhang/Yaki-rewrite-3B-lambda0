@@ -1,21 +1,84 @@
-"""Where a run's files live.  Three namespaces that can never be confused:
+"""Where a run's files live, and the checked stage records that make a run resumable.
 
+Three namespaces that can never be confused:
   run    <WORK_ROOT>/run       production: the only namespace post-processing and upload accept
   smoke  <WORK_ROOT>/smoke     on-device smoke test on pinned fixtures; never read by `run`
   mock   <WORK_ROOT>/mock_run  CPU orchestration tests with the mock backend; never uploaded
+
+A stage record (<ns>/_stages/<stage>.json) is trusted only if ALL of these still hold:
+  * namespace, stage name, release.yaml sha256 and input identity (repo, revision, manifest digest) match
+  * every upstream stage record it was built from still has the same content digest
+  * the post-processing runtime (pyarrow/numpy/tokenizers/datatrove/... versions) is unchanged
+  * every artifact it lists exists with the recorded size (quick) -- and sha256 (deep, before publishing)
+An untrusted record is moved to _stages/invalid/ (never deleted) and only that stage is recomputed; if the
+recomputation reproduces identical content, downstream records stay valid and are not redone.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
 from .config import Config, sha256_file
 
 ROOT_NAME = {"run": "run", "smoke": "smoke", "mock": "mock_run"}
+VOLATILE = ("finished",)
+DEPENDS = {
+    "inputs_verified": (),
+    "generation_validated": ("inputs_verified",),
+    "merged": ("generation_validated", "inputs_verified"),
+    "stripped": ("merged",),
+    "retained": ("stripped",),
+    "assembled": ("retained", "stripped"),
+    "base": ("inputs_verified",),
+    "shuffled": ("assembled", "base"),
+    "tokenized": ("shuffled",),
+    "validated": ("tokenized", "shuffled", "assembled", "base", "retained", "generation_validated"),
+    "export_built": ("validated",),
+    "uploaded": ("export_built",),
+    "smoke_passed": (),
+}
+POST_RUNTIME_MODULES = ("pyarrow", "numpy", "tokenizers", "transformers", "datatrove", "pandas")
+
+
+class StageRecordError(RuntimeError):
+    pass
+
+
+def record_digest(rec: dict) -> str:
+    body = {k: v for k, v in rec.items() if k not in VOLATILE}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def post_runtime() -> dict:
+    import importlib.metadata as md
+    import sys
+
+    out = {"python": sys.version.split()[0]}
+    for m in POST_RUNTIME_MODULES:
+        try:
+            out[m] = md.version(m)
+        except md.PackageNotFoundError:
+            out[m] = None
+    return out
+
+
+def file_entry(p: Path, root: Path) -> tuple[str, list]:
+    st = p.stat()
+    return p.relative_to(root).as_posix(), [st.st_size, sha256_file(p)]
+
+
+def inventory(paths, root: Path, threads: int = 8) -> dict:
+    paths = sorted(Path(p) for p in paths)
+    with ThreadPoolExecutor(threads) as ex:
+        return dict(ex.map(lambda p: file_entry(p, root), paths))
 
 
 class Layout:
@@ -55,7 +118,9 @@ class Layout:
         return sorted(int(p.stem.split("_")[1]) for p in self.source_dir.glob("shard_*.parquet"))
 
     def source_sha256(self, s: int) -> str:
-        return _sha_cached(str(self.source_shard(s)), self.source_shard(s).stat().st_mtime_ns)
+        p = self.source_shard(s)
+        st = p.stat()
+        return _sha_cached(str(p), st.st_mtime_ns, st.st_size, st.st_ino)
 
     # ------------------------------------------------------------------ generation
     @property
@@ -76,7 +141,7 @@ class Layout:
     def workers_dir(self) -> Path:
         return self.gen_dir / "_workers"
 
-    # ------------------------------------------------------------------ post-processing
+    # ------------------------------------------------------------------ stage records
     def d(self, *parts) -> Path:
         p = self.root.joinpath(*parts)
         p.mkdir(parents=True, exist_ok=True)
@@ -86,16 +151,121 @@ class Layout:
     def stage_dir(self) -> Path:
         return self.d("_stages")
 
-    def stage_done(self, name: str) -> dict | None:
-        p = self.stage_dir / f"{name}.json"
-        return json.loads(p.read_text()) if p.exists() else None
+    def _record_path(self, name: str) -> Path:
+        return self.stage_dir / f"{name}.json"
 
-    def mark_stage(self, name: str, payload: dict) -> None:
+    def raw_record(self, name: str) -> dict | None:
+        p = self._record_path(name)
+        if not p.exists():
+            return None
+        try:
+            return json.loads(p.read_text())
+        except ValueError:
+            return {"_unreadable": True}
+
+    def binding(self, name: str) -> dict:
+        from .fetch import identity
+
+        up = {}
+        for dep in DEPENDS.get(name, ()):
+            r = self.raw_record(dep)
+            up[dep] = record_digest(r) if r else None
+        return dict(stage=name, namespace=self.ns, release_sha256=self.cfg.release_sha256,
+                    inputs=identity(self.cfg), upstream=up,
+                    post_runtime=post_runtime() if name not in ("inputs_verified", "smoke_passed") else None)
+
+    def mark_stage(self, name: str, payload: dict, artifacts: dict | None = None) -> dict:
         from kys3b.io import atomic_write_json
 
-        payload = dict(payload, stage=name, namespace=self.ns, release_sha256=self.cfg.release_sha256,
-                       finished=time.strftime("%Y-%m-%dT%H:%M:%S"))
-        atomic_write_json(payload, self.stage_dir / f"{name}.json")
+        b = self.binding(name)
+        missing = [k for k, v in b["upstream"].items() if v is None]
+        if missing:
+            raise StageRecordError(f"cannot record {name}: upstream record(s) {missing} missing")
+        rec = dict(payload, **b, artifacts=artifacts or {}, finished=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        atomic_write_json(rec, self._record_path(name))
+        return rec
+
+    def stage_problems(self, name: str, deep: bool = False) -> list[str]:
+        """Why the record of `name` cannot be trusted (empty list = trusted). Missing record -> ['missing']."""
+        rec = self.raw_record(name)
+        if rec is None:
+            return ["missing"]
+        if rec.get("_unreadable"):
+            return ["record is not valid JSON"]
+        probs = []
+        b = self.binding(name)
+        for k in ("stage", "namespace", "release_sha256", "inputs"):
+            if rec.get(k) != b[k]:
+                probs.append(f"{k} changed: recorded {str(rec.get(k))[:120]} != now {str(b[k])[:120]}")
+        if b["post_runtime"] is not None and rec.get("post_runtime") != b["post_runtime"]:
+            probs.append(f"post-processing runtime changed: {rec.get('post_runtime')} -> {b['post_runtime']}")
+        for dep, dig in b["upstream"].items():
+            if dig is None or rec.get("upstream", {}).get(dep) != dig:
+                probs.append(f"upstream {dep} changed or missing since this stage was recorded")
+        arts = rec.get("artifacts")
+        if not isinstance(arts, dict):
+            probs.append("no artifact inventory")
+            arts = {}
+
+        def one(item):
+            rel, (size, sha) = item
+            p = self.root / rel
+            if not p.is_file():
+                return f"missing {rel}"
+            if p.stat().st_size != size:
+                return f"size changed {rel}"
+            if deep and sha256_file(p) != sha:
+                return f"content changed {rel}"
+            return None
+
+        with ThreadPoolExecutor(16 if deep else 4) as ex:
+            bad = [x for x in ex.map(one, arts.items()) if x]
+        if bad:
+            probs.append(f"{len(bad)} artifact problem(s), e.g. {bad[:5]}")
+        return probs
+
+    def stage_done(self, name: str, deep: bool = False) -> dict | None:
+        """The record if it is trusted, else None (callers that need the reason use stage_problems)."""
+        return self.raw_record(name) if not self.stage_problems(name, deep=deep) else None
+
+    def invalidate(self, name: str, why: list[str]) -> Path | None:
+        """Move an untrusted record aside (kept for forensics) so only this stage is recomputed."""
+        p = self._record_path(name)
+        if not p.exists():
+            return None
+        dst = self.d("_stages", "invalid") / f"{name}.{time.strftime('%Y%m%dT%H%M%S')}.{os.getpid()}.json"
+        os.replace(p, dst)
+        dst.with_suffix(".why.txt").write_text("\n".join(why) + "\n")
+        self.log(f"stage {name}: record not trusted ({'; '.join(why)[:400]}); moved to {dst.name}; recomputing")
+        return dst
+
+    def require(self, name: str, deep: bool = False) -> dict:
+        probs = self.stage_problems(name, deep=deep)
+        if probs:
+            raise StageRecordError(f"stage {name} is not complete/valid: {'; '.join(probs)[:800]}. "
+                                   f"Re-run ./run.sh: it recomputes only invalid stages.")
+        return self.raw_record(name)
+
+    # ------------------------------------------------------------------ one controller at a time
+    @contextmanager
+    def controller(self):
+        """Exclusive controller for this namespace (atomic claim + heartbeat; dead/zombie owners are reclaimed)."""
+        from kys3b.claims import Heartbeat
+
+        from .liveness import make_claims
+
+        cl = make_claims(self.root / "_controller", self.cfg.gen["claim_stale_seconds"])
+        if not cl.try_claim(0):
+            meta = cl._read(cl._path(0)) or {}
+            raise RuntimeError(f"another controller is running on {self.ns}: host {meta.get('host')} pid "
+                               f"{meta.get('pid')} (heartbeat {meta.get('heartbeat')}). Check `./run.sh status`; "
+                               "if that process is gone on another host the claim expires after "
+                               f"{self.cfg.gen['claim_stale_seconds']}s.")
+        try:
+            with Heartbeat(cl, 0, min(60, self.cfg.gen["heartbeat_seconds"])):
+                yield
+        finally:
+            cl.release(0)
 
     def log(self, msg: str) -> None:
         line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
@@ -107,5 +277,5 @@ class Layout:
 
 
 @lru_cache(maxsize=4096)
-def _sha_cached(path: str, mtime_ns: int) -> str:
+def _sha_cached(path: str, mtime_ns: int, size: int, ino: int) -> str:
     return sha256_file(path)
