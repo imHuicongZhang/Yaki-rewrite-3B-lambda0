@@ -358,6 +358,7 @@ def run_state(tmp_path, monkeypatch):
     import huggingface_hub
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", hub.download)
+    monkeypatch.setattr("l0yaki.upload.BATCH_FILES", 5, raising=False)          # several guarded commits even for a tiny export
     return cfg, lay, hub
 
 
@@ -433,6 +434,11 @@ def test_obs2_transfer_cache_is_bound_to_the_destination(run_state):
     hist = lay.d("_stages", "history")
     os.replace(lay.stage_dir / "uploaded.json", hist / "uploaded.manual.json")
     cfg.operator["output_repo"] = "yaki/second-copy"
+    # state of an older version's transfer cache, claiming everything is already committed (to the first repo)
+    for r in lay.raw_record("export_built")["artifacts"]:
+        m = lay.root / "export/.cache/huggingface/upload" / (r[len("export/"):] + ".metadata")
+        m.parent.mkdir(parents=True, exist_ok=True)
+        m.write_text("committed")
     upload(cfg, lay, api=hub)
     assert hub.skipped_by_cache == []                         # a cache made for repo A never skips files for B
     assert "READY.json" in hub.head("yaki/second-copy")["files"]
@@ -528,7 +534,7 @@ def test_publish_preflight_is_read_only_and_distinguishes_unverified(run_state):
     cfg, lay, hub = run_state
     r = preflight(cfg, api=hub)
     assert r["grant"] == "confirmed" and r["repo_exists"] is False
-    assert not [c for c in hub.calls if c[0] in ("create_repo", "upload_file", "upload_large_folder")]
+    assert not [c for c in hub.calls if c[0] in ("create_repo", "create_commit", "upload_file", "upload_large_folder")]
     hub.role = None                      # token role not reported: unverified is not a grant
     with pytest.raises(PublishError, match="could not be verified"):
         preflight(cfg, api=hub)

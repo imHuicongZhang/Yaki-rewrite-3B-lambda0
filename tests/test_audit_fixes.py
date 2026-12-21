@@ -75,6 +75,7 @@ def run_state(tmp_path, monkeypatch):
     import huggingface_hub
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", hub.download)
+    monkeypatch.setattr("l0yaki.upload.BATCH_FILES", 5, raising=False)          # several guarded commits even for a tiny export
     return cfg, lay, hub
 
 

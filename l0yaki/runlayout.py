@@ -46,6 +46,9 @@ DEPENDS = {
     "uploaded": ("export_built",),
     "smoke_passed": (),
 }
+# evidence a record must carry to be trusted: a `validated` record without the independent corpus check was written by
+# code that never compared the published rows with the selection, and can vouch for nothing
+REQUIRED_PAYLOAD = {"validated": ("corpus_check",)}
 POST_RUNTIME_MODULES = ("pyarrow", "numpy", "tokenizers", "transformers", "datatrove", "pandas")
 
 
@@ -206,6 +209,9 @@ class Layout:
                 probs.append(f"upstream {dep} changed or missing since this stage was recorded")
         if not isinstance(rec.get("artifacts"), dict):
             probs.append("no artifact inventory")
+        for k in REQUIRED_PAYLOAD.get(name, ()):
+            if not rec.get(k):
+                probs.append(f"the record carries no {k} (written by an older version)")
         bad = self.artifact_problems(name, deep=deep)
         if bad:
             probs.append(f"{len(bad)} artifact problem(s), e.g. {[f'{k} {r}' for r, k in bad[:5]]}")

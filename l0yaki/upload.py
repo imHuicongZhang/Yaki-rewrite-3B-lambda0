@@ -10,7 +10,7 @@ Export payload = an EXPLICIT list derived from trusted stage records (never a di
   manifests/release.yaml, manifests/provenance.json, README.md, manifests/SHA256SUMS
 Built into <run>/export/.  Anything else found there (an earlier READY.json, orphaned or stale files) is
 moved to <run>/export_stale/<time>/ -- never hashed, never uploaded, never deleted.  The resumable Hub cache
-that upload_large_folder keeps in export/.cache/ is outside the payload and outside SHA256SUMS.  The built
+that older versions kept in export/.cache/ is outside the payload and outside SHA256SUMS.  The built
 export is recorded (stage export_built: every file's size and sha256) and reused unchanged by retries.
 
 Upload is idempotent and resumable:
@@ -19,17 +19,17 @@ Upload is idempotent and resumable:
   1. identity again; an existing repo must have the configured visibility (never changed automatically), hold no
      path outside this export, and every occupied path of this export must already have EXACTLY our size and hash
      (a conflicting README.md or data file is never overwritten); exact earlier partial uploads are not re-sent
-  2. the upload_large_folder transfer cache is bound to (repo, visibility, export) and set aside for anything else
-  3. upload_large_folder(allow_patterns = the payload paths still missing)
-  4. verify: the tree at commit C == payload ∪ {.gitattributes}; every file's size and LFS sha256 / git blob id
+  2. the payload paths still missing are committed in batches, each with parent_commit = the head verified before it:
+     the Hub refuses a batch if anyone committed in between, so nothing of theirs is ever overwritten.  No local
+     transfer cache is used; what is already there is read from the live tree
+  3. after each batch the new head must be exactly our commit on that parent (also after a lost reply)
+  4. at the head C after the last batch: tree(C) must be the payload, every file by size and hash
   5. READY.json (exact canonical bytes) uploaded with parent_commit=C (fails if anything was pushed in between)
   6. verify_published() at the final head F: F is the READY commit, its parent is C, tree(C) and tree(F) are the
      payload (+READY at F only), READY bytes at F are exactly ours; only then is `uploaded` recorded
 A receipt is answered only for the same destination and only after verify_published() on the live repo; a
 changed target or drift (foreign file, visibility, READY, new commits) stops with an explanation.  A READY.json
 on the Hub that is not exactly ours (forged, edited, wrong repo/counts/commit, invalid JSON) is refused.
-Known limit: upload_large_folder has no parent-commit guard, so a third party writing one of this export's own
-paths DURING the transfer is detected afterwards (step 4/6 refuse), not prevented.
 """
 from __future__ import annotations
 
@@ -422,26 +422,73 @@ def verify_published(api, repo: str, private: bool, ex: Path, expected: dict, bu
     if bad:
         raise PublishError(f"{repo}@{v[:12]} (the commit READY.json vouches for) does not hold exactly this export: "
                            f"{bad[:5]}")
+    meta = [r for r in sorted(HUB_META) if (tree.get(r) and tree[r].blob_id) != (vt.get(r) and vt[r].blob_id)]
+    if meta:
+        raise PublishError(f"{repo}@{final[:12]}: the READY commit also changed {meta}; it must change READY.json only")
     return dict(final=final, verified_commit=v)
 
 
-def _bind_cache(lay: Layout, ex: Path, repo: str, private: bool, sums: str) -> None:
-    """upload_large_folder keeps 'already committed' state in export/.cache/huggingface/ WITHOUT the repo name. That
-    state is valid only for one destination and one export; for anything else it is set aside (never deleted)."""
-    want = dict(repo=repo, private=private, sums_sha256=sums)
-    marker = ex / ".cache" / "l0_destination.json"
-    cur = None
-    if marker.exists():
-        try:
-            cur = json.loads(marker.read_text())
-        except ValueError:
-            cur = None
-    if cur != want and (ex / ".cache").exists():
-        dst = lay.d("export_stale", time.strftime("%Y%m%dT%H%M%S") + ".hubcache")
-        os.replace(ex / ".cache", dst / ".cache")
-        lay.log(f"upload: transfer cache was made for {cur}; set aside to {dst}")
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(json.dumps(want) + "\n")
+BATCH_FILES, BATCH_BYTES = 50, 20 * 2**30          # one commit each; an interrupted batch is re-sent, LFS data deduplicated
+TRANSIENT = ("429", "Too Many Requests", "500 ", "502", "503", "504", "timed out", "Connection", "IncompleteRead")
+
+
+def _batches(rels, expected):
+    out, size = [[]], 0
+    for r in rels:
+        if out[-1] and (len(out[-1]) >= BATCH_FILES or size + expected[r][0] > BATCH_BYTES):
+            out.append([])
+            size = 0
+        out[-1].append(r)
+        size += expected[r][0]
+    return [b for b in out if b]
+
+
+def _transfer(api, lay: Layout, repo: str, ex: Path, expected: dict, missing: list, parent: str, private: bool,
+              attempts: int = 6) -> str:
+    """Commit the missing files in batches, every commit guarded by the head we verified (parent_commit): the Hub
+    refuses it if anyone committed in between, so nobody else's file can be overwritten.  No local transfer cache is
+    consulted -- what is already there is read from the live tree.  Returns the new head."""
+    from huggingface_hub import CommitOperationAdd
+
+    todo = _batches(missing, expected)
+    for n, batch in enumerate(todo, 1):
+        for attempt in range(1, attempts + 1):
+            err = None
+            try:
+                api.create_commit(repo_id=repo, repo_type="dataset", parent_commit=parent,
+                                  operations=[CommitOperationAdd(path_in_repo=r, path_or_fileobj=str(ex / r)) for r in batch],
+                                  commit_message=f"λ=0 corpus: files {n}/{len(todo)}")
+            except Exception as e:  # noqa: BLE001 -- the live head decides what happened
+                err = e
+            info = _repo_info(api, repo)
+            if info is None:
+                raise PublishError(f"{repo} disappeared during the upload") from err
+            if bool(info.private) != private:
+                raise PublishError(f"{repo} visibility changed to private={info.private} during the upload, expected "
+                                   f"private={private}; stopped") from err
+            if info.sha == parent:                       # nothing landed
+                if err is None:
+                    raise PublishError(f"{repo}: the Hub accepted a commit but the head did not move; re-run ./run.sh")
+                if attempt == attempts or not any(t in f"{type(err).__name__}: {err}" for t in TRANSIENT):
+                    raise err
+                wait = min(300, 10 * 2 ** (attempt - 1))
+                lay.log(f"upload: batch {n}/{len(todo)} failed ({str(err)[:160]}); retry {attempt} in {wait}s")
+                time.sleep(wait)
+                continue
+            # the head moved: it must be exactly our commit on top of `parent` (also when only the reply was lost)
+            commits = [c.commit_id for c in api.list_repo_commits(repo, repo_type="dataset", revision=info.sha)]
+            before, after = _tree(api, repo, parent), _tree(api, repo, info.sha)
+            ours = (commits[:2] == [info.sha, parent] and set(after) - HUB_META == (set(before) | set(batch)) - HUB_META
+                    and all(_same(ex, r, *expected[r], after[r]) for r in batch)
+                    and all((after[r].size, after[r].blob_id) == (f.size, f.blob_id) for r, f in before.items()
+                            if r not in HUB_META))      # the Hub adds LFS rules to .gitattributes in our own commit
+            if not ours:
+                raise PublishError(f"{repo} was changed by someone else during the upload (head {info.sha[:12]} is not "
+                                   f"our commit on {parent[:12]}). Nothing of theirs was overwritten and nothing more "
+                                   "is written; inspect the repo, then re-run or use a new repo.") from err
+            parent = info.sha
+            break
+    return parent
 
 
 def _write_check(lay: Layout, res: dict) -> None:
@@ -465,6 +512,10 @@ def upload(cfg: Config, lay: Layout, api=None) -> dict:
                 f"now names {repo} (private={private}). Nothing was published. To keep the old destination, restore "
                 "operator.yaml. To ALSO publish to the new one, move run/_stages/uploaded.json to run/_stages/history/ "
                 "(it stays as evidence) and re-run.")
+        damaged = lay.stage_problems("export_built", deep=True)
+        if damaged and damaged != ["missing"]:     # a local export file changed: restore it from its verified sources
+            lay.invalidate("export_built", damaged)
+            build_export(cfg, lay)
         probs = lay.stage_problems("uploaded", deep=True)
         if not probs:
             built = lay.require("export_built", deep=True)
@@ -490,43 +541,35 @@ def upload(cfg: Config, lay: Layout, api=None) -> dict:
         ex, built = build_export(cfg, lay)
         lay.require("export_built", deep=True)
     expected = {r[len("export/"):]: tuple(v) for r, v in built["artifacts"].items()}
-    _bind_cache(lay, ex, repo, private, built["sums_sha256"])
     info = _repo_info(api, repo)
-    present: set = set()
-    if info is not None:
-        if bool(info.private) != private:
-            raise PublishError(f"{repo} exists with private={info.private}, operator.yaml says output_private={private}. "
-                               "Visibility is never changed automatically: fix operator.yaml or the repo yourself.")
-        tree = _tree(api, repo, info.sha)
-        foreign = sorted(set(tree) - set(expected) - HUB_META - {"READY.json"})
-        if foreign:
-            raise PublishError(f"{repo} already holds {len(foreign)} file(s) that are not part of this export "
-                               f"(e.g. {foreign[:5]}): pre-existing or stale data. Use a new repo or remove them yourself.")
-        conflict = sorted(r for r in set(tree) & set(expected) if not _same(ex, r, *expected[r], tree[r]))
-        if conflict:
-            raise PublishError(f"{repo} already holds {len(conflict)} file(s) under this export's paths with DIFFERENT "
-                               f"content (e.g. {conflict[:5]}); nothing was overwritten. Use a new repo or remove them "
-                               "yourself.")
-        if "READY.json" in tree:                       # interrupted after READY, before the local record
-            live = verify_published(api, repo, private, ex, expected, built)    # refuses any READY that is not ours
-            rec = dict(repo=repo, user=ident["user"], private=private, verified_commit=live["verified_commit"],
-                       ready_commit=live["final"], files=len(expected), sums_sha256=built["sums_sha256"])
-            lay.mark_stage("uploaded", rec)
-            _write_check(lay, dict(ok=True, repo=repo, **live))
-            return rec
-        present = set(tree) & set(expected)            # exact earlier partial upload: not sent again
-    else:
+    if info is None:
         api.create_repo(repo, repo_type="dataset", private=private, exist_ok=False)
         info = _repo_info(api, repo)
-        if info is None or bool(info.private) != private:
-            raise PublishError(f"{repo} was created with private={getattr(info, 'private', None)}, expected {private}")
-    missing = sorted(set(expected) - present)
+        if info is None:
+            raise PublishError(f"{repo} was created but cannot be read; re-run ./run.sh")
+    if bool(info.private) != private:
+        raise PublishError(f"{repo} exists with private={info.private}, operator.yaml says output_private={private}. "
+                           "Visibility is never changed automatically: fix operator.yaml or the repo yourself.")
+    tree = _tree(api, repo, info.sha)
+    foreign = sorted(set(tree) - set(expected) - HUB_META - {"READY.json"})
+    if foreign:
+        raise PublishError(f"{repo} already holds {len(foreign)} file(s) that are not part of this export "
+                           f"(e.g. {foreign[:5]}): pre-existing or stale data. Use a new repo or remove them yourself.")
+    conflict = sorted(r for r in set(tree) & set(expected) if not _same(ex, r, *expected[r], tree[r]))
+    if conflict:
+        raise PublishError(f"{repo} already holds {len(conflict)} file(s) under this export's paths with DIFFERENT "
+                           f"content (e.g. {conflict[:5]}); nothing was overwritten. Use a new repo or remove them "
+                           "yourself.")
+    if "READY.json" in tree:                       # interrupted after READY, before the local record
+        live = verify_published(api, repo, private, ex, expected, built)    # refuses any READY that is not ours
+        rec = dict(repo=repo, user=ident["user"], private=private, verified_commit=live["verified_commit"],
+                   ready_commit=live["final"], files=len(expected), sums_sha256=built["sums_sha256"])
+        lay.mark_stage("uploaded", rec)
+        _write_check(lay, dict(ok=True, repo=repo, **live))
+        return rec
+    missing = sorted(set(expected) - set(tree))    # exact earlier partial upload: not sent again
     lay.log(f"publishing {len(missing)} of {len(expected)} files to {repo} as {ident['user']} (private={private})")
-    if missing:
-        api.upload_large_folder(repo_id=repo, repo_type="dataset", folder_path=str(ex),
-                                allow_patterns=missing, ignore_patterns=[".cache/**", "READY.json"])
-    info = _repo_info(api, repo)
-    commit = info.sha
+    commit = _transfer(api, lay, repo, ex, expected, missing, info.sha, private)
     bad = _remote_problems(ex, expected, _tree(api, repo, commit), set())
     if bad:
         raise PublishError(f"remote verification failed for {len(bad)} files, e.g. {bad[:5]}; re-run ./run.sh "

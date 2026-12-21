@@ -48,6 +48,10 @@ class StageError(RuntimeError):
     pass
 
 
+class CorpusMismatch(StageError):
+    """final/shuffled does not hold the rows it must hold although every stage record is self-consistent."""
+
+
 def check(cond, msg):
     if not cond:
         raise StageError(msg)
@@ -89,7 +93,9 @@ def check_ids(got, want, what: str) -> None:
     first = int(diff[0]) if diff.size else n
     raise StageError(f"{what}: doc_id order differs from the selection ({got.size} rows, expected {want.size}; "
                      f"first difference at row {first}: got {got[first] if first < got.size else None}, "
-                     f"expected {want[first] if first < want.size else None}). The file is not trusted.")
+                     f"expected {want[first] if first < want.size else None}). The file is not trusted. Repair: move it "
+                     "and the record _stages/<its directory: merged|stripped>.json out of the run directory, then re-run; "
+                     "only that stage and what depends on it is recomputed.")
 
 
 def n_text_shards(lay):
@@ -631,6 +637,7 @@ def validate_final(cfg: Config, lay: Layout) -> dict:
     check(sorted(p.name for p in fin.glob("part_*.parquet")) == sorted(s["part_sha256"]),
           "final/shuffled holds files the shuffle record does not list (or misses some)")
     check(len(s["part_sha256"]) == int(s["out_shards"]) > 0, "shuffle record part count inconsistent")
+    cc = corpus_check(cfg, lay)          # independent of every record above: the actual rows vs the selection
     gv = deep["generation_validated"]
     check(gv["work_units"] == 2 * len(lay.source_shards()) and len(gv["artifacts"]) == 2 * gv["work_units"],
           "generation record does not cover every work unit")
@@ -651,7 +658,6 @@ def validate_final(cfg: Config, lay: Layout) -> dict:
     check(t["tokens"] == exp_tok - t["empty_text_documents_skipped"],
           "tokenized total != train tokens - empty documents")
     ret = deep["retained"]
-    cc = corpus_check(cfg, lay)          # independent of every record above: the actual rows vs the selection
     check(cc["rows"] == rows and cc["train_tokens"] == tok, "corpus check and record totals disagree")
     out = dict(rows=rows, corpus_train_tokens=tok, by_source_prompt=sp, base=b, strategy=a, corpus_check=cc,
                strategy_overshoot=int(a["total_train_tokens"] - cfg.target),
@@ -664,6 +670,15 @@ def validate_final(cfg: Config, lay: Layout) -> dict:
     atomic_write_json(out, lay.d("reports") / "FINAL_VALIDATION.json")
     lay.mark_stage("validated", out, inventory([lay.root / "reports" / "FINAL_VALIDATION.json"], lay.root))
     return out
+
+
+def distrust_corpus(lay: Layout, why: str) -> None:
+    """After a CorpusMismatch: the records from `assembled` on agree with files that hold the wrong rows (e.g. they were
+    built from a since-repaired input).  Set those records aside so the stages are rebuilt from the verified
+    selection, masks and stripped shards.  assemble rewrites every file that differs; shuffle and tokenize keep the
+    old outputs aside as *.stale.*"""
+    for name in ("validated", "tokenized", "shuffled", "assembled"):
+        lay.invalidate(name, [why])
 
 
 # =========================================================================== 10. independent corpus check
@@ -785,7 +800,8 @@ def corpus_check(cfg: Config, lay: Layout) -> dict:
                 o[2] = (o[2] + v[2]) & _MASK64
                 o[3] = (o[3] + v[3]) & _MASK64
                 o[4] += v[4]
-    check(set(act) <= {"wikipedia", "distill", "original"}, f"unexpected source_prompt labels {sorted(act)}")
+    if not set(act) <= {"wikipedia", "distill", "original"}:
+        raise CorpusMismatch(f"unexpected source_prompt labels {sorted(act)}")
     res = {}
     for L in ("wikipedia", "distill", "original"):
         e, a = exp.get(L, [[], 0, 0, 0, 0]), act.get(L, [[], 0, 0, 0, 0])
@@ -796,10 +812,11 @@ def corpus_check(cfg: Config, lay: Layout) -> dict:
             miss = np.setdiff1d(ei, ai)[:5].tolist()
             extra = np.setdiff1d(ai, ei)[:5].tolist()
             dup = int(ai.size - np.unique(ai).size)
-            raise StageError(f"final corpus, {L} rows: doc_ids differ from the expected set ({ai.size} rows, expected "
+            raise CorpusMismatch(f"final corpus, {L} rows: doc_ids differ from the expected set ({ai.size} rows, expected "
                              f"{ei.size}; missing e.g. {miss}; unexpected e.g. {extra}; repeated {dup})")
-        check(a[1:4] == e[1:4], f"final corpus, {L} rows: content differs from the trusted rows (same doc_ids, but "
-                                f"text or token counts changed)")
+        if a[1:4] != e[1:4]:
+            raise CorpusMismatch(f"final corpus, {L} rows: content differs from the trusted rows (same doc_ids, but "
+                                 "text or token counts changed)")
         res[L] = dict(rows=int(ai.size), train_tokens=int(a[4]), digest=f"{a[2]:016x}{a[3]:016x}")
     base_ids = np.sort(np.concatenate(exp["original"][0])) if exp.get("original") else np.zeros(0, np.int64)
     for L in ("wikipedia", "distill"):

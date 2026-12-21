@@ -140,14 +140,23 @@ def cmd_run(a) -> int:
             steps = [("merged", post.merge), ("stripped", post.strip), ("retained", post.retain),
                      ("assembled", post.assemble), ("base", post.base), ("shuffled", post.shuffle),
                      ("tokenized", post.tokenize), ("validated", post.validate_final)]
-            for name, fn in steps:
-                if a.until and STOP_ORDER.index(name) > STOP_ORDER.index(a.until):
-                    break
-                if need(name):
-                    lay.log(f"== stage {name}")
-                    fn(cfg, lay)
-                if not a.mock:
-                    state.write(cfg)
+
+            def run_steps():
+                for name, fn in steps:
+                    if a.until and STOP_ORDER.index(name) > STOP_ORDER.index(a.until):
+                        break
+                    if need(name):
+                        lay.log(f"== stage {name}")
+                        fn(cfg, lay)
+                    if not a.mock:
+                        state.write(cfg)
+
+            try:
+                run_steps()
+            except post.CorpusMismatch as e:       # self-consistent records over wrong rows: rebuild them ONCE
+                lay.log(f"final validation refused the corpus: {e}; rebuilding from assemble on (once)")
+                post.distrust_corpus(lay, f"final validation refused the corpus: {e}")
+                run_steps()                        # a second mismatch is raised: nothing is validated or published
             if not a.mock and not a.no_upload and not a.until:
                 from .upload import upload
 

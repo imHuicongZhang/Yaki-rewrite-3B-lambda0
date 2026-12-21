@@ -86,6 +86,7 @@ class FakeHub:
 
     def upload_large_folder(self, repo_id, folder_path, repo_type=None, allow_patterns=None, ignore_patterns=None, **kw):
         self.calls.append(("upload_large_folder", repo_id))
+        self._hook("before_transfer", repo_id)
         root = Path(folder_path)
         cache = root / ".cache" / "huggingface" / "upload"
         files = {}
@@ -113,6 +114,27 @@ class FakeHub:
         for rel in keys:
             (cache / (rel + ".metadata")).parent.mkdir(parents=True, exist_ok=True)
             (cache / (rel + ".metadata")).write_text("committed")
+
+    def create_commit(self, repo_id, operations, commit_message, parent_commit=None, repo_type=None, **kw):
+        """Like the real one: a stale parent is refused, and unchanged files are dropped (no empty commit)."""
+        self.calls.append(("create_commit", repo_id, parent_commit))
+        first = sum(c[0] == "create_commit" for c in self.calls) == 1
+        if first:
+            self._hook("before_transfer", repo_id)
+        else:
+            self._hook("mid_upload", repo_id)
+        files = {op.path_in_repo: Path(op.path_or_fileobj).read_bytes() for op in operations}
+        self.uploaded_paths.append(sorted(files))
+        now = self.head(repo_id)["files"]
+        files = {k: v for k, v in files.items() if now.get(k) != v}
+        if not files:
+            return SimpleNamespace(oid=self.head(repo_id)["sha"])
+        # the Hub itself may add LFS rules for large files to .gitattributes within the same commit
+        rules = b"".join(f"{k} filter=lfs diff=lfs merge=lfs -text\n".encode() for k in files if k.endswith(".ds"))
+        meta = {".gitattributes": now[".gitattributes"] + rules} if rules else {}
+        sha = self._commit(repo_id, dict(files, **meta), commit_message, parent=parent_commit)
+        self._hook("after_commit", repo_id)
+        return SimpleNamespace(oid=sha)
 
     def upload_file(self, path_or_fileobj, path_in_repo, repo_id, repo_type=None, parent_commit=None,
                     commit_message=None, **kw):
@@ -226,7 +248,7 @@ def fake_validated_run(work: Path, operator: dict | None = None):
     fv.parent.mkdir(parents=True, exist_ok=True)
     v = dict(rows=10, corpus_train_tokens=100, base=dict(docs=4, train_tokens=20),
              strategy=dict(p1=dict(rows=3, train_tokens=10), distill=dict(rows=0, train_tokens=0)),
-             strategy_overshoot=0, tokenized_tokens=100)
+             strategy_overshoot=0, tokenized_tokens=100, corpus_check=dict(rows=10, train_tokens=100))
     fv.write_text(json.dumps(v))
     lay.mark_stage("validated", v, inventory([fv], r))
     eng = lay.workers_dir / "engine_host_1.json"
