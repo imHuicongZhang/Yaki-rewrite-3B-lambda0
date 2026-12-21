@@ -22,7 +22,7 @@ Inputs are pinned to commit `81af93f545b43fcb869ede2535c6821adf3f5552` of the HF
 > reviewed branch explicitly and check the commit you were given:
 
 ```bash
-git clone --branch fix/audit-20261216-followup --single-branch \
+git clone --branch fix/gb200-cusparselt-tag --single-branch \
     https://github.com/imHuicongZhang/Yaki-rewrite-3B-lambda0 && cd Yaki-rewrite-3B-lambda0
 git log -1 --format=%H            # must equal the reviewed commit named in the handoff message
 cp configs/operator.template.yaml configs/operator.yaml   # fill in the <PLACEHOLDERS>; keep allow_production: false
@@ -35,6 +35,14 @@ hf auth login         # as yourself; never put a token in any file of this repo
 ./setup.sh            # checks the host, builds <WORK_ROOT>/envs/rewrite, downloads and verifies inputs and model
 ./run.sh smoke        # on-device smoke test of both prompts on ONE GPU; review <WORK_ROOT>/smoke/reports/SMOKE_REPORT.json
 ```
+
+**GB200 setup recovery.** If the old setup stopped on the cuSPARSELt 0.8.0 platform tag, use
+the updated launcher and commit together. Keep the existing work root, operator config and
+`rewrite` environment. The installer retries verification in place without reinstalling packages.
+On Linux ARM64 it accepts only the single known NVIDIA `sbsa` diagnostic after checking the
+locked package, installed metadata, library digest and dynamic loading. All other dependency
+errors stop setup. Never edit the wheel metadata or skip the self-test. Review the new smoke
+report before proceeding.
 
 **Step 2: production**, only after the smoke test passed and was reviewed. Set `allow_production: true` in
 `configs/operator.yaml` (until then `./run.sh` refuses to start). With upload enabled (the default) the destination is

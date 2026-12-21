@@ -9,7 +9,7 @@
 # * Installs EXACTLY requirements/runtime.<arch>.hashes.txt with --no-deps --only-binary=:all:
 #   --require-hashes: no resolver, no source builds, no unpinned packages.
 # * Isolated: PYTHONNOUSERSITE=1, PYTHONPATH/PYTHONHOME unset; venvs never see system site-packages.
-# * Fatal unless: every lock pin matches, `pip check` is clean, and scripts/env_selftest.py passes
+# * Fatal unless: all lock pins, scripts/check_dependencies.py and scripts/env_selftest.py pass
 #   (essential imports incl. pandas, isolation, a real vendored strip_shard on an int32 Parquet).
 set -euo pipefail
 WORK_ROOT="${1:?usage: create_env.sh <WORK_ROOT>}"
@@ -44,7 +44,10 @@ PY
 }
 
 selftest() {
-  "$ENV/bin/python" -m pip check || { echo "[env] FAIL: pip check reports broken requirements (see above)"; return 1; }
+  "$ENV/bin/python" -I "$REPO/scripts/check_dependencies.py" || {
+    echo "[env] FAIL: dependency verification failed (see above)"
+    return 1
+  }
   "$ENV/bin/python" -I "$REPO/scripts/env_selftest.py" "$REPO" "$@"
 }
 
