@@ -314,6 +314,9 @@ def run_worker(cfg: Config, lay: Layout, backend: str, passes=PASSES, max_units=
     if os.environ.get("L0_TEST_PAUSE_AFTER_CLAIM") and backend != "mock":
         raise RuntimeError("L0_TEST_PAUSE_AFTER_CLAIM is a mock-only test hook")
     if backend == "vllm" and lay.ns == "run":
+        # Local and Slurm workers can start independently of the controller.
+        if cfg.operator.get("allow_production") is not True:
+            raise RuntimeError("production worker disabled: allow_production must be true after smoke review")
         from .smoke import smoke_gate
 
         smoke_gate(cfg)          # cheap pre-check before loading the model; the device check follows below

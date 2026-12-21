@@ -343,6 +343,7 @@ def test_obs6_worker_enforces_the_intact_evidence(tmp_path):
 
     cfg, lay = _smoke_pass(tmp_path)
     _same_size_edit(lay.root / "reports/SMOKE_REPORT.json", b'"passed": true,', b'"passed":false,')
+    cfg.operator["allow_production"] = True  # reach the evidence check being tested
     with pytest.raises(SmokeGateError):
         run_worker(cfg, Layout(cfg, "run"), "vllm")
 
@@ -584,3 +585,40 @@ def test_production_needs_explicit_enable_after_smoke(tmp_path, monkeypatch, cap
     assert "allow_production" in capsys.readouterr().err
     tpl = (REPO / "configs/operator.template.yaml").read_text()
     assert "\nallow_production: false" in tpl
+
+
+@pytest.mark.parametrize("enabled", [False, None])
+def test_worker_production_switch_before_model_even_with_valid_smoke(tmp_path, monkeypatch, enabled):
+    from l0yaki import generate, smoke
+
+    cfg, _ = _smoke_pass(tmp_path)
+    if enabled is None:
+        cfg.operator.pop("allow_production", None)
+    else:
+        cfg.operator["allow_production"] = enabled
+    assert smoke.smoke_gate(cfg, runtime=RT)["passed"] is True
+    monkeypatch.setattr(generate, "Config", lambda: cfg)
+    monkeypatch.setattr(smoke, "smoke_gate", lambda *a, **kw: pytest.fail("worker did not check the switch first"))
+    with pytest.raises(RuntimeError, match="allow_production"):
+        generate.main([])  # direct worker defaults to vllm + run
+    with pytest.raises(RuntimeError, match="allow_production"):
+        generate.main(["--namespace", "run", "--backend", "vllm"])  # local / Slurm
+    assert not (cfg.paths.run / "generation").exists()
+
+
+def test_worker_smoke_namespace_works_with_production_disabled(tmp_path, monkeypatch):
+    from l0yaki import generate
+    from kys3b import prompts
+
+    cfg = Config(work_root_override=str(tmp_path), mock=True)
+    cfg.operator["allow_production"] = False
+
+    class ReachedPromptCheck(Exception):
+        pass
+
+    def reached():
+        raise ReachedPromptCheck()
+
+    monkeypatch.setattr(prompts, "check_md5", reached)
+    with pytest.raises(ReachedPromptCheck):
+        generate.run_worker(cfg, Layout(cfg, "smoke"), "vllm")

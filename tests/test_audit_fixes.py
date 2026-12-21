@@ -351,6 +351,7 @@ def test_production_worker_checks_smoke_before_loading_model(tmp_path):
     from l0yaki.smoke import SmokeGateError
 
     cfg = Config(work_root_override=str(tmp_path), mock=True)
+    cfg.operator["allow_production"] = True  # reach the evidence check being tested
     with pytest.raises(SmokeGateError):
         run_worker(cfg, Layout(cfg, "run"), "vllm")
 
